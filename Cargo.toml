@@ -17,6 +17,7 @@ exclude = [
     ".gitignore",
     "AGENTS.md",
     "CLAUDE.md",
+    "docs/",
     "release-plz.toml",
 ]
 
