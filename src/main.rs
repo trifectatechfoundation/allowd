@@ -5,6 +5,7 @@ compile_error!("allowd runs only on Linux: it reads processes through pidfds and
 
 mod authority;
 mod id;
+mod logind;
 mod proc;
 mod rules;
 mod userdb;
