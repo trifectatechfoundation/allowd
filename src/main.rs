@@ -4,6 +4,7 @@
 compile_error!("allowd runs only on Linux: it reads processes through pidfds and `/proc`");
 
 mod authority;
+mod cookie;
 mod id;
 mod logind;
 mod proc;
