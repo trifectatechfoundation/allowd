@@ -21,8 +21,8 @@ use std::{
     pin::pin,
     process,
 };
-use zbus::{Connection, connection, names::BusName, object_server::InterfaceRef};
-use zbus_polkit::policykit1::AuthorityProxy;
+use zbus::{Connection, Message, connection, names::BusName, object_server::InterfaceRef};
+use zbus_polkit::policykit1::{AuthorityProxy, Subject};
 
 /// An authority and a fake logind served on the session bus, and a client connected to them.
 ///
@@ -99,6 +99,11 @@ impl Setup {
             .await
             .unwrap()
     }
+
+    /// Another connection to the session bus.
+    pub async fn connect(&self) -> Connection {
+        Connection::session().await.unwrap()
+    }
 }
 
 /// A uid other than the test's, of the users of the fake logind.
@@ -135,6 +140,20 @@ pub async fn bus_pidfd(connection: &Connection) -> (OwnedFd, u32) {
     );
 
     (pidfd, pid)
+}
+
+/// A `system-bus-name` subject for the unique name of `connection`, as a service makes one for the
+/// sender of a call that it gets.
+pub fn bus_name_subject(connection: &Connection) -> Subject<'static> {
+    let call = Message::method_call("/", "Frobnicate")
+        .sender(connection.unique_name().unwrap())
+        .build(&())
+        .unwrap();
+
+    Subject::new_for_message_header(&call.header())
+        .unwrap()
+        .try_into_owned()
+        .unwrap()
 }
 
 #[tokio::test]
