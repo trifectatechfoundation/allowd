@@ -31,6 +31,10 @@ allowd needs Linux 6.13 or later: it finds out which process a pidfd refers to, 
 through the `PIDFD_GET_INFO` ioctl, which Linux has from 6.13 on. An older kernel works too if the
 ioctl is backported to it, as it is to CentOS Stream 10's 6.12.
 
+The system bus has to be dbus-broker 34 or later, or dbus-daemon 1.16 or later, which give the
+pidfds of their clients' processes (`ProcessFD`). allowd identifies the process that a caller runs
+in by its pidfd alone: by the time a pid is looked up, another process can have it.
+
 ## Building
 
 ```bash
