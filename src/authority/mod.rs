@@ -1,15 +1,16 @@
 //! The `org.freedesktop.PolicyKit1.Authority` interface.
 
 mod agents;
+mod authentication;
 
 use crate::{
     logind::Logind,
     rules::Verdict,
     subject::{self, Caller, Resolved},
 };
-use agents::{Agents, Registration, Scope};
+use agents::{Agents, Registration, Scope, Unregistered};
 use futures_util::StreamExt;
-use std::{collections::HashMap, pin::pin};
+use std::{collections::HashMap, path::Path, pin::pin};
 use zbus::{
     Connection, ObjectPath, Str, Variant,
     fdo::{DBusProxy, NameOwnerChanged, NameOwnerChangedStream},
@@ -39,29 +40,37 @@ pub struct Authority {
     /// The name that logind is reached at.
     #[cfg(test)]
     logind: BusName<'static>,
-    /// The registered authentication agents.
+    /// The socket that userdb is reached at.
+    #[cfg(test)]
+    userdb: std::path::PathBuf,
+    /// The registered authentication agents, and their authentications in progress.
     agents: Agents,
 }
 
 impl Authority {
     /// The authority of the system: it trusts uid 0 as root, and reaches logind at
-    /// [`logind::NAME`](crate::logind::NAME).
+    /// [`logind::NAME`](crate::logind::NAME) and userdb at
+    /// [`userdb::SOCKET`](crate::userdb::SOCKET).
     pub fn new() -> Self {
         Self {
             #[cfg(test)]
             root: 0,
             #[cfg(test)]
             logind: crate::logind::NAME,
+            #[cfg(test)]
+            userdb: crate::userdb::SOCKET.into(),
             agents: Agents::default(),
         }
     }
 
-    /// An authority that trusts `root` as the uid of root, and reaches logind at `logind`.
+    /// An authority that trusts `root` as the uid of root, reaches logind at `logind`, and userdb
+    /// at `userdb`.
     #[cfg(test)]
-    pub fn for_tests(root: u32, logind: BusName<'static>) -> Self {
+    pub fn for_tests(root: u32, logind: BusName<'static>, userdb: std::path::PathBuf) -> Self {
         Self {
             root,
             logind,
+            userdb,
             ..Self::new()
         }
     }
@@ -138,8 +147,9 @@ impl Authority {
     /// Root may check for any subject, and pass details. Anyone else may only check for a subject
     /// of its own user, and pass none; a process must still run as the uid passed with it.
     ///
-    /// The rules decide whether the subject is authorized, or has to authenticate, which makes the
-    /// check a challenge.
+    /// The rules decide whether the subject is authorized, or has to authenticate. A subject that
+    /// has to authenticate does so through the agent of its process or session, if `flags` allow
+    /// user interaction and there's such an agent. It's a challenge otherwise.
     //
     // In a 1-tuple, for zbus to send the result as one argument, a structure, as polkit declares
     // it, and libpolkit reads it: zbus sends a structure on its own as its fields.
@@ -158,8 +168,6 @@ impl Authority {
         flags: CheckAuthorizationFlags,
         cancellation_id: &str,
     ) -> Result<(AuthorizationResult<'static>,), Error> {
-        // Any action is checked alike, as the rules know of none.
-        let _ = action_id;
         // Checks can't be cancelled, so the ID to cancel this one by goes unused.
         let _ = cancellation_id;
 
@@ -169,6 +177,14 @@ impl Authority {
         if !self.may_check(&caller, &subject, has_details) {
             return Err(not_authorized(has_details));
         }
+        // TODO: Fail for any action that the authority doesn't know, as polkitd does here, once it
+        // reads polkit's policy files. Until then, fail for an ID that no policy file could
+        // declare: agents show the ID in their dialogs, so any caller could put text there.
+        if !is_action_id(action_id) {
+            return Err(Error::Failed(
+                format!("Action {action_id} is not registered").into(),
+            ));
+        }
 
         let result = match Verdict::for_subject(subject.uid(), self.root(), flags) {
             Verdict::Authorized => AuthorizationResult {
@@ -176,12 +192,20 @@ impl Authority {
                 is_challenge: false,
                 details: HashMap::new(),
             },
-            // TODO: Authenticate the subject through an agent, rather than answer with a challenge.
-            Verdict::AdministratorAuthentication => AuthorizationResult {
-                is_authorized: false,
-                is_challenge: true,
-                details: result_details(&details),
-            },
+            Verdict::AdministratorAuthentication => {
+                // Authenticating takes the user's interaction, and an agent to ask the user.
+                let agent = if flags.contains(CheckAuthorizationFlags::ALLOW_USER_INTERACTION) {
+                    self.agent_for(connection, &subject).await?
+                } else {
+                    None
+                };
+                let Some(agent) = agent else {
+                    return Ok((challenge(&details),));
+                };
+
+                self.authenticate(agent, &caller, &subject, action_id, &details)
+                    .await?
+            }
         };
 
         Ok((result,))
@@ -267,7 +291,7 @@ impl Authority {
     }
 
     /// Unregisters the caller's authentication agent at `object_path` for `subject`, which the
-    /// caller must be allowed to register an agent for.
+    /// caller must be allowed to register an agent for, and has it cancel its authentications.
     async fn unregister_authentication_agent(
         &self,
         #[zbus(header)] header: Header<'_>,
@@ -278,7 +302,13 @@ impl Authority {
         let connection = emitter.connection();
         let caller = Caller::of(connection, &header).await?;
         let (scope, _) = self.agent_scope(connection, &caller, &subject).await?;
-        self.agents.unregister(&scope, caller.name(), object_path)?;
+        let Unregistered { proxy, cookies } =
+            self.agents.unregister(&scope, caller.name(), object_path)?;
+        for cookie in &cookies {
+            // The agent is unregistered whether the cancellation reaches it or not, as in polkitd:
+            // its authentications end as it answers them, or leaves the bus.
+            let _ = authentication::cancel(&proxy, cookie).await;
+        }
         // The registry has changed whether the signal goes out or not, so failing the call would
         // tell the caller otherwise.
         let _ = Self::changed(&emitter).await;
@@ -286,43 +316,62 @@ impl Authority {
         Ok(())
     }
 
-    /// Takes the word of polkit's helper that the user of an authentication agent authenticated
-    /// as `identity` for the authentication with `cookie`.
+    /// Takes the word of polkit's helper, which only root may give, that the user of an
+    /// authentication agent authenticated as `identity` for the authentication with `cookie`.
+    ///
+    /// It doesn't tell the uid of the agent's user, unlike its successors, so it's taken for an
+    /// authentication through an agent of any user.
     async fn authentication_agent_response(
         &self,
+        #[zbus(header)] header: Header<'_>,
+        #[zbus(connection)] connection: &Connection,
         cookie: &str,
         identity: Identity<'_>,
     ) -> Result<(), Error> {
-        // TODO: Take the responses for authentications through agents. Until there are any, no
-        // cookie is known.
-        let _ = (cookie, identity);
+        self.ensure_root(connection, &header).await?;
 
-        Err(no_session_for_cookie())
+        self.agents.respond(cookie, None, &identity)
     }
 
     /// Same as `AuthenticationAgentResponse`, for an authentication through an agent of the user
     /// with `uid`.
     async fn authentication_agent_response2(
         &self,
+        #[zbus(header)] header: Header<'_>,
+        #[zbus(connection)] connection: &Connection,
         uid: u32,
         cookie: &str,
         identity: Identity<'_>,
     ) -> Result<(), Error> {
-        let _ = (uid, cookie, identity);
+        self.ensure_root(connection, &header).await?;
 
-        Err(no_session_for_cookie())
+        self.agents.respond(cookie, Some(uid), &identity)
     }
 
-    /// Same as `AuthenticationAgentResponse2`, with the agent's process as `subject`.
+    /// Same as `AuthenticationAgentResponse2`, with the agent's process as `subject`: a
+    /// `unix-process`, by its pidfd or by its pid and start time, passed with the uid of the
+    /// agent's user.
     async fn authentication_agent_response3(
         &self,
+        #[zbus(header)] header: Header<'_>,
+        #[zbus(connection)] connection: &Connection,
         cookie: &str,
         identity: Identity<'_>,
         subject: Subject<'_>,
     ) -> Result<(), Error> {
-        let _ = (cookie, identity, subject);
+        self.ensure_root(connection, &header).await?;
+        if subject.kind() != "unix-process" {
+            // polkitd's error, as it reads a subject of another kind as a process without a
+            // pidfd or a pid.
+            return Err(Error::Failed(
+                "Subject's PIDFD '-1' for PID '0' is no longer valid.".into(),
+            ));
+        }
+        // A process that has gone, or been replaced, fails. The uid is the one that root passed,
+        // whatever the process's is now.
+        let agent = Resolved::of(connection, &self.logind(connection), &subject).await?;
 
-        Err(no_session_for_cookie())
+        self.agents.respond(cookie, Some(agent.uid()), &identity)
     }
 
     #[zbus(property)]
@@ -533,6 +582,19 @@ impl Authority {
         Err(Error::Failed("The caller left the bus".into()))
     }
 
+    /// Fails, with polkitd's error, unless the caller of the call with `header` is root, as
+    /// polkit's helper is.
+    async fn ensure_root(&self, connection: &Connection, header: &Header<'_>) -> Result<(), Error> {
+        let caller = Caller::of(connection, header).await?;
+        if caller.uid() != self.root() {
+            return Err(Error::Failed(
+                "Only uid 0 may invoke this method. This incident has been logged.".into(),
+            ));
+        }
+
+        Ok(())
+    }
+
     /// Whether `caller` may check for `subject`, passing details if `has_details`.
     ///
     /// Root may check for any subject, and pass details. Anyone else may only check for a subject
@@ -566,6 +628,18 @@ impl Authority {
     fn logind(&self, connection: &Connection) -> Logind {
         Logind::with_name(connection, self.logind.clone())
     }
+
+    /// The socket that userdb is reached at.
+    #[cfg(not(test))]
+    fn userdb(&self) -> &Path {
+        Path::new(crate::userdb::SOCKET)
+    }
+
+    /// The socket that userdb is reached at.
+    #[cfg(test)]
+    fn userdb(&self) -> &Path {
+        &self.userdb
+    }
 }
 
 /// Whether the connection with the unique name `name` is on the bus that `connection` is on.
@@ -593,6 +667,24 @@ fn not_authorized(has_details: bool) -> Error {
     Error::NotAuthorized(message.into())
 }
 
+/// Whether `action_id` has the shape of an action's ID: 1 to 255 bytes of ASCII letters, digits,
+/// `.`, `-` and `_`.
+fn is_action_id(action_id: &str) -> bool {
+    let allowed = |byte: u8| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_');
+
+    (1..=255).contains(&action_id.len()) && action_id.bytes().all(allowed)
+}
+
+/// The result for a subject that could authenticate, but isn't to be asked, in a check with
+/// `details` (see [`result_details`]).
+fn challenge(details: &HashMap<&str, &str>) -> AuthorizationResult<'static> {
+    AuthorizationResult {
+        is_authorized: false,
+        is_challenge: true,
+        details: result_details(details),
+    }
+}
+
 /// The details of the result of a check with `details`, for a subject that has to authenticate as
 /// an administrator, as polkitd tells them: the check's, and what the rules come to, as
 /// `polkit.result`.
@@ -613,11 +705,6 @@ fn result_details(details: &HashMap<&str, &str>) -> HashMap<Str<'static>, Str<'s
 /// anything.
 fn fallback(options: &HashMap<&str, Variant<'_>>) -> bool {
     matches!(options.get("fallback"), Some(Variant::Bool(true)))
-}
-
-/// polkitd's error for a response for an authentication with a cookie that it doesn't know.
-fn no_session_for_cookie() -> Error {
-    Error::Failed("No session for cookie".into())
 }
 
 /// The ID of pkexec's action, for running a program as another user.
@@ -651,7 +738,7 @@ mod tests {
     #[tokio::test]
     async fn a_check_without_a_sender_fails() {
         let setup = Setup::new(Root::Me).await;
-        let authority = Authority::for_tests(own_uid(), setup.logind.clone());
+        let authority = Authority::for_tests(own_uid(), setup.logind.clone(), setup.userdb.clone());
         // The bus sets the sender of each call that it passes on, so this one bypasses it.
         let call = Message::method_call(PATH, "CheckAuthorization")
             .build(&())
@@ -746,6 +833,32 @@ mod tests {
     }
 
     #[test]
+    fn action_ids_are_polkits() {
+        let longest = "a".repeat(255);
+        for id in [
+            "org.freedesktop.policykit.exec",
+            "a",
+            "A-Z_a-z.0-9",
+            &longest,
+        ] {
+            assert!(is_action_id(id), "{id}");
+        }
+        let too_long = "a".repeat(256);
+        let others = [
+            "",
+            &too_long,
+            "org.example run",
+            "org.example\nrun",
+            "org.exämple.run",
+            "org/example/run",
+            "$(program)",
+        ];
+        for id in others {
+            assert!(!is_action_id(id), "{id:?}");
+        }
+    }
+
+    #[test]
     fn only_a_true_boolean_makes_a_fallback() {
         let cases = [
             (Some(Variant::from(true)), true),
@@ -767,7 +880,7 @@ mod tests {
     #[tokio::test]
     async fn a_caller_without_a_process_is_in_no_session() {
         let setup = Setup::new(Root::Me).await;
-        let authority = Authority::for_tests(own_uid(), setup.logind.clone());
+        let authority = Authority::for_tests(own_uid(), setup.logind.clone(), setup.userdb.clone());
         // Though its user has a display session.
         let caller = Caller::new(
             own_uid(),
@@ -783,7 +896,7 @@ mod tests {
     #[tokio::test]
     async fn a_caller_outside_sessions_and_displays_is_in_no_session() {
         let setup = Setup::new(Root::Me).await;
-        let authority = Authority::for_tests(own_uid(), setup.logind.clone());
+        let authority = Authority::for_tests(own_uid(), setup.logind.clone(), setup.userdb.clone());
         // A process that no session holds, of a user without a display session.
         let caller = Caller::new(
             OTHER_UID,
@@ -799,7 +912,7 @@ mod tests {
     #[tokio::test]
     async fn a_user_may_not_register_for_a_matching_process_of_another_user() {
         let setup = Setup::new(Root::Me).await;
-        let authority = Authority::for_tests(own_uid(), setup.logind.clone());
+        let authority = Authority::for_tests(own_uid(), setup.logind.clone(), setup.userdb.clone());
         // A caller of another user than the test's, which isn't root.
         let caller = Caller::new(
             OTHER_UID,
@@ -820,7 +933,7 @@ mod tests {
     #[tokio::test]
     async fn a_user_may_not_register_for_another_users_session_that_it_is_in() {
         let setup = Setup::new(Root::Me).await;
-        let authority = Authority::for_tests(own_uid(), setup.logind.clone());
+        let authority = Authority::for_tests(own_uid(), setup.logind.clone(), setup.userdb.clone());
         // A process of another user than the test's in the test user's session, as `su` leaves
         // one.
         let caller = Caller::new(
@@ -843,7 +956,7 @@ mod tests {
     #[tokio::test]
     async fn an_agent_is_withdrawn_when_the_bus_cannot_be_asked() {
         let setup = Setup::new(Root::Me).await;
-        let authority = Authority::for_tests(own_uid(), setup.logind.clone());
+        let authority = Authority::for_tests(own_uid(), setup.logind.clone(), setup.userdb.clone());
         let registration = register_for_c1(&authority, &setup.client).await;
         // The connection that the bus is to be asked on.
         let closed = setup.connect().await;
@@ -861,7 +974,7 @@ mod tests {
     #[tokio::test]
     async fn an_agent_whose_caller_leaves_as_it_registers_is_withdrawn() {
         let setup = Setup::new(Root::Me).await;
-        let authority = Authority::for_tests(own_uid(), setup.logind.clone());
+        let authority = Authority::for_tests(own_uid(), setup.logind.clone(), setup.userdb.clone());
         let leaving = setup.connect().await;
         let name = leaving.unique_name().unwrap().clone();
         let call = Message::method_call(PATH, "RegisterAuthenticationAgent")
