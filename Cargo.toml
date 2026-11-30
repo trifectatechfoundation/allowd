@@ -23,7 +23,7 @@ exclude = [
 
 [dependencies]
 tokio = { version = "1.54.1", features = ["macros", "rt"] }
-zbus = { version = "6.3.0", default-features = false, features = ["tokio"] }
+zbus = { version = "6.6", default-features = false, features = ["proxy", "service", "tokio"] }
 
 [profile.release]
 lto = "fat"
