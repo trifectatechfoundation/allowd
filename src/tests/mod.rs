@@ -5,6 +5,7 @@
 //! it. So they own no well-known names, and address each other by unique name.
 
 mod agents;
+mod authentication;
 mod checks;
 mod fake_logind;
 pub mod fake_userdb;
@@ -17,9 +18,11 @@ use crate::{
     id::Uid,
 };
 use fake_logind::{FakeLogind, FakeSession, FakeUser, Stall};
+use fake_userdb::{GroupRecord, UserRecord};
 use futures_util::StreamExt;
 use std::{
     os::fd::{AsFd, OwnedFd},
+    path::PathBuf,
     pin::pin,
     process,
 };
@@ -37,6 +40,8 @@ pub struct Setup {
     pub authority: InterfaceRef<Authority>,
     /// The name of the fake logind, to pass where logind's name goes.
     pub logind: BusName<'static>,
+    /// The socket of the fake userdb (see [`userdb`]), to pass where userdb's socket goes.
+    pub userdb: PathBuf,
     /// The stall of the fake logind's answers to `GetSessionByPID`.
     pub logind_stall: Stall,
     server: Connection,
@@ -86,6 +91,7 @@ impl Setup {
         .await
         .unwrap();
         let logind = BusName::from(fake_logind.unique_name().unwrap().to_owned());
+        let userdb = userdb();
         let server = Connection::session().await.unwrap();
         // Before the authority is served, so that no agent leaves unseen, and with the departures
         // taken from then on, as `main` takes them before it requests the name that agents reach
@@ -98,7 +104,10 @@ impl Setup {
             .unwrap();
         server
             .object_server()
-            .at(PATH, Authority::for_tests(Uid::new(root), logind.clone()))
+            .at(
+                PATH,
+                Authority::for_tests(Uid::new(root), logind.clone(), userdb.clone()),
+            )
             .await
             .unwrap();
         let authority = server.object_server().interface(PATH).await.unwrap();
@@ -117,6 +126,7 @@ impl Setup {
             client,
             authority,
             logind,
+            userdb,
             logind_stall,
             server,
             _logind: fake_logind,
@@ -129,7 +139,7 @@ impl Setup {
     }
 
     /// A proxy of the authority, on `connection`.
-    pub async fn proxy_on(&self, connection: &Connection) -> AuthorityProxy<'_> {
+    pub async fn proxy_on(&self, connection: &Connection) -> AuthorityProxy<'static> {
         AuthorityProxy::builder(connection)
             .destination(self.server.unique_name().unwrap().clone())
             .build()
@@ -163,6 +173,29 @@ pub const OTHER_UID: u32 = 4242;
 pub const PID_IN_C2: u32 = u32::MAX - 1;
 pub const PID_OF_OWN_USER: u32 = u32::MAX - 2;
 pub const PID_OF_OTHER_USER: u32 = u32::MAX - 3;
+
+/// Serves a fake userdb, until the test ends, and returns its socket. Its users are root, the
+/// test's and [`OTHER_UID`], none of them a member of the `wheel` group, which it has: root alone
+/// is an administrator.
+fn userdb() -> PathBuf {
+    let user = |name, uid| UserRecord {
+        name,
+        uid,
+        gid: uid,
+    };
+    let users = vec![
+        user("root", 0),
+        user("me", own_uid()),
+        user("other", OTHER_UID),
+    ];
+    let wheel = GroupRecord {
+        name: "wheel",
+        gid: 10,
+        members: vec![],
+    };
+
+    fake_userdb::serve(users, vec![wheel])
+}
 
 /// The real uid of the test.
 pub fn own_uid() -> u32 {
