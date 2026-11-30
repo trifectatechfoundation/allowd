@@ -2,6 +2,7 @@
 
 mod authority;
 mod id;
+mod userdb;
 
 use authority::{Authority, NAME, PATH};
 use futures_util::StreamExt;

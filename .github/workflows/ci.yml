@@ -22,11 +22,18 @@ jobs:
         with:
           persist-credentials: false
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - name: Install the D-Bus daemon
+      - name: Install the D-Bus daemon and userdbd
         run: |
           sudo apt-get update
-          sudo apt-get install -y dbus
-      - name: Run the tests
+          sudo apt-get install -y dbus systemd-userdbd
+          sudo systemctl start systemd-userdbd.socket
+      # The tests that only need records that every system has, such as root's, run against
+      # userdbd, unless `ALLOWD_FAKE_USERDB` has them use a fake, so the tests run once each way.
+      - name: Run the tests, against userdbd
+        run: dbus-run-session --config-file .github/dbus-session.conf -- cargo --locked test
+      - name: Run the tests, against the fake userdb alone
+        env:
+          ALLOWD_FAKE_USERDB: 1
         run: dbus-run-session --config-file .github/dbus-session.conf -- cargo --locked test
 
   build:

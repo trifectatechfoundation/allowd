@@ -158,6 +158,14 @@ names. Where your session has none (in a container or over SSH, for instance), h
 dbus-run-session -- cargo test
 ```
 
+Some of the tests talk to userdb, systemd's user and group database, so they need systemd-userdbd
+to run (on Debian and Ubuntu, install the `systemd-userdbd` package). Where it can't run, have
+those tests use a fake userdb instead:
+
+```sh
+ALLOWD_FAKE_USERDB=1 cargo test
+```
+
 Also please ensure that code is formatted correctly by running:
 
 ```sh
