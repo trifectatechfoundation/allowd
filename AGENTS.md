@@ -11,7 +11,8 @@ the humans they work for. Above all:
   body on what changed and why. The human author rewords most of them, so leave out long
   explanations, and lists of the files or items that changed.
 - **Commit messages follow the Conventional Commits**, with the description in lowercase, as
-  `CONTRIBUTING.md` describes.
+  `CONTRIBUTING.md` describes. Use `feat(internal)` for features that users don't see, such as a
+  module that other modules build on, which keeps them out of the changelog.
 - **Never add AI-workflow artifacts, such as design docs and implementation plans, to the
   repository**: the sessions that the commits link to already record them.
 - **Disclose the AI's help in every commit**, with these trailers and no `Co-Authored-By`:
