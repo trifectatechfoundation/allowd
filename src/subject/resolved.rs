@@ -86,6 +86,22 @@ impl Resolved {
         self.session.as_ref()
     }
 
+    /// The subject with the given uid, whether it matches, process and session.
+    #[cfg(test)]
+    pub fn new(
+        uid: Uid,
+        uid_matches: bool,
+        process: Option<Process>,
+        session: Option<ObjectPath<'static>>,
+    ) -> Self {
+        Self {
+            uid,
+            uid_matches,
+            process,
+            session,
+        }
+    }
+
     /// Resolves the `system-bus-name` subject of the given name, through the bus.
     ///
     /// Fails for the bus's own name, `org.freedesktop.DBus`, which is no connection's.
@@ -249,7 +265,7 @@ mod tests {
     use crate::{
         proc::ProcessEntry,
         tests::{
-            OTHER_UID, Setup, bus_name_subject, bus_pidfd, own_uid,
+            OTHER_UID, Root, Setup, bus_name_subject, bus_pidfd, own_uid,
             subject::{
                 Call, PID, START_TIME, Scripted, UID, failed, not_a_pidfd, process_with,
                 scripted_process,
@@ -265,7 +281,7 @@ mod tests {
 
     #[tokio::test(flavor = "local")]
     async fn a_process_by_pid_resolves() {
-        let setup = Setup::new().await;
+        let setup = Setup::new(Root::Me).await;
         let subject = Subject::new_for_pid(process::id(), None, None).unwrap();
 
         let resolved = Resolved::of(&setup.client, &logind(&setup), &subject)
@@ -283,7 +299,7 @@ mod tests {
 
     #[tokio::test(flavor = "local")]
     async fn a_process_by_pid_without_start_time_is_refused() {
-        let setup = Setup::new().await;
+        let setup = Setup::new(Root::Me).await;
         let (pid, uid) = (process::id(), own_uid().cast_signed());
         // Without a start time, and with 0, which polkit's clients send for one that they couldn't
         // look up, the pid could be another process's by now.
@@ -311,7 +327,7 @@ mod tests {
 
     #[tokio::test(flavor = "local")]
     async fn a_process_with_another_uid_does_not_match() {
-        let setup = Setup::new().await;
+        let setup = Setup::new(Root::Me).await;
         let subject =
             Subject::new_for_pid(process::id(), None, Some(OTHER_UID.cast_signed())).unwrap();
 
@@ -330,7 +346,7 @@ mod tests {
 
     #[tokio::test(flavor = "local")]
     async fn a_replaced_process_fails() {
-        let setup = Setup::new().await;
+        let setup = Setup::new(Root::Me).await;
         let pid = process::id();
         // Any start time but this process's.
         let start_time = ProcessEntry::new(Pid::new(pid)).start_time().unwrap() + 1;
@@ -349,7 +365,7 @@ mod tests {
 
     #[tokio::test(flavor = "local")]
     async fn a_gone_process_fails() {
-        let setup = Setup::new().await;
+        let setup = Setup::new(Root::Me).await;
         let pid = u32::MAX;
         // With a start time and a uid, the subject is made without a look at `/proc`.
         let subject = Subject::new_for_pid(pid, Some(1), Some(own_uid().cast_signed())).unwrap();
@@ -366,7 +382,7 @@ mod tests {
 
     #[tokio::test(flavor = "local")]
     async fn a_process_without_uid_fails() {
-        let setup = Setup::new().await;
+        let setup = Setup::new(Root::Me).await;
         let pid = process::id();
         let start_time = ProcessEntry::new(Pid::new(pid)).start_time().unwrap();
         // Without a uid, with -1, which polkit's clients send for one they couldn't look up, and
@@ -398,7 +414,7 @@ mod tests {
 
     #[tokio::test(flavor = "local")]
     async fn a_process_without_pid_or_pidfd_fails() {
-        let setup = Setup::new().await;
+        let setup = Setup::new(Root::Me).await;
         let uid = own_uid().cast_signed();
         // With a uid alone, and with a pid that doesn't decode as one, which leaves the subject
         // without any of its details, its uid included.
@@ -426,7 +442,7 @@ mod tests {
 
     #[tokio::test(flavor = "local")]
     async fn a_process_by_pidfd_resolves() {
-        let setup = Setup::new().await;
+        let setup = Setup::new(Root::Me).await;
         let (pidfd, pid) = bus_pidfd(&setup.client).await;
         let subject = Subject::new_for_owner(pidfd, own_uid().cast_signed());
 
@@ -442,7 +458,7 @@ mod tests {
 
     #[tokio::test(flavor = "local")]
     async fn a_start_time_passed_with_a_pidfd_is_ignored() {
-        let setup = Setup::new().await;
+        let setup = Setup::new(Root::Me).await;
         let (pidfd, pid) = bus_pidfd(&setup.client).await;
         // As a client in a time namespace may see it.
         let start_time = ProcessEntry::new(Pid::new(pid)).start_time().unwrap() + 1;
@@ -467,7 +483,7 @@ mod tests {
 
     #[tokio::test(flavor = "local")]
     async fn a_file_cannot_pass_for_a_pidfd() {
-        let setup = Setup::new().await;
+        let setup = Setup::new(Root::Me).await;
         let file = File::open("/dev/null").unwrap();
         // With the pid of this process, which mustn't stand in for the pidfd's.
         let subject = received(
@@ -488,7 +504,7 @@ mod tests {
 
     #[tokio::test(flavor = "local")]
     async fn a_bus_name_resolves_through_the_bus() {
-        let setup = Setup::new().await;
+        let setup = Setup::new(Root::Me).await;
         let subject = bus_name_subject(&setup.client);
 
         let resolved = Resolved::of(&setup.client, &logind(&setup), &subject)
@@ -506,7 +522,7 @@ mod tests {
 
     #[tokio::test(flavor = "local")]
     async fn a_bus_name_must_be_unique() {
-        let setup = Setup::new().await;
+        let setup = Setup::new(Root::Me).await;
         // The bus returns the credentials of a well-known name's owner too, and its own for its own
         // name, which zbus takes for a unique one, as the sender of the bus's messages.
         let cases = [
@@ -534,7 +550,7 @@ mod tests {
 
     #[tokio::test(flavor = "local")]
     async fn a_bus_name_that_has_left_fails() {
-        let setup = Setup::new().await;
+        let setup = Setup::new(Root::Me).await;
         let leaving = setup.connect().await;
         let name = leaving.unique_name().unwrap().clone();
         let subject = bus_name_subject(&leaving);
@@ -572,7 +588,7 @@ mod tests {
 
     #[tokio::test(flavor = "local")]
     async fn a_session_resolves_through_logind() {
-        let setup = Setup::new().await;
+        let setup = Setup::new(Root::Me).await;
         let subject = Subject::new_for_unix_session("c2");
 
         let resolved = Resolved::of(&setup.client, &logind(&setup), &subject)
@@ -590,7 +606,7 @@ mod tests {
 
     #[tokio::test(flavor = "local")]
     async fn an_unknown_session_fails() {
-        let setup = Setup::new().await;
+        let setup = Setup::new(Root::Me).await;
         let subject = Subject::new_for_unix_session("c9");
 
         let error = Resolved::of(&setup.client, &logind(&setup), &subject)
@@ -608,7 +624,7 @@ mod tests {
 
     #[tokio::test(flavor = "local")]
     async fn a_session_without_id_fails() {
-        let setup = Setup::new().await;
+        let setup = Setup::new(Root::Me).await;
         let subject = received("unix-session", []);
 
         let error = Resolved::of(&setup.client, &logind(&setup), &subject)
@@ -625,7 +641,7 @@ mod tests {
 
     #[tokio::test(flavor = "local")]
     async fn sessions_relative_to_the_caller_are_refused() {
-        let setup = Setup::new().await;
+        let setup = Setup::new(Root::Me).await;
 
         // As logind does, the fake one takes them for sessions of its own caller, and finds the
         // test's.
@@ -645,7 +661,7 @@ mod tests {
 
     #[tokio::test(flavor = "local")]
     async fn an_unknown_kind_fails() {
-        let setup = Setup::new().await;
+        let setup = Setup::new(Root::Me).await;
         // The kind of an identity, not of a subject.
         let subject = received("unix-user", [("uid", Variant::from(0u32))]);
 

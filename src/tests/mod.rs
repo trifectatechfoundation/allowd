@@ -4,13 +4,17 @@
 //! test` starts one where there's none) and share with each other and with whatever else is on
 //! it. So they own no well-known names, and address each other by unique name.
 
+mod checks;
 mod fake_logind;
 pub mod fake_userdb;
 mod properties;
 mod stubs;
 pub mod subject;
 
-use crate::authority::{Authority, PATH};
+use crate::{
+    authority::{Authority, PATH},
+    id::Uid,
+};
 use fake_logind::{FakeLogind, FakeSession, FakeUser};
 use futures_util::StreamExt;
 use std::{
@@ -38,18 +42,16 @@ pub struct Setup {
 }
 
 impl Setup {
-    /// Serves an authority on a connection of its own, without requesting its well-known name.
-    pub async fn new() -> Self {
-        let server = connection::Builder::session()
-            .serve_at(PATH, Authority)
-            .build()
-            .await
-            .unwrap();
-        let authority = server.object_server().interface(PATH).await.unwrap();
-        let client = Connection::session().await.unwrap();
-
+    /// Serves an authority that trusts `root` and reaches the fake logind, on a connection of its
+    /// own, without requesting its well-known name.
+    pub async fn new(root: Root) -> Self {
+        let root = match root {
+            Root::Me => own_uid(),
+            Root::Other => OTHER_UID,
+            Root::Nobody => u32::MAX,
+        };
         assert_ne!(own_uid(), OTHER_UID, "the test runs as the other user");
-        let logind = FakeLogind::new(
+        let fake_logind = FakeLogind::new(
             vec![
                 FakeSession {
                     id: "c1",
@@ -78,13 +80,21 @@ impl Setup {
         .serve()
         .await
         .unwrap();
+        let logind = BusName::from(fake_logind.unique_name().unwrap().to_owned());
+        let server = connection::Builder::session()
+            .serve_at(PATH, Authority::for_tests(Uid::new(root), logind.clone()))
+            .build()
+            .await
+            .unwrap();
+        let authority = server.object_server().interface(PATH).await.unwrap();
+        let client = Connection::session().await.unwrap();
 
         Self {
             client,
             authority,
-            logind: BusName::from(logind.unique_name().unwrap().to_owned()),
+            logind,
             server,
-            _logind: logind,
+            _logind: fake_logind,
         }
     }
 
@@ -103,6 +113,17 @@ impl Setup {
     }
 }
 
+/// The uid that an authority under test trusts as root.
+#[derive(Clone, Copy, Debug)]
+pub enum Root {
+    /// The uid of the test itself.
+    Me,
+    /// [`OTHER_UID`], so that a subject can be root while the test isn't.
+    Other,
+    /// A uid that no process has.
+    Nobody,
+}
+
 /// A uid other than the test's, of the users of the fake logind.
 pub const OTHER_UID: u32 = 4242;
 
@@ -117,6 +138,11 @@ pub const PID_OF_OTHER_USER: u32 = u32::MAX - 3;
 pub fn own_uid() -> u32 {
     // SAFETY: `getuid` takes nothing, and can't fail.
     unsafe { libc::getuid() }
+}
+
+/// A `unix-process` subject for the test's process, with its uid.
+pub fn own_process() -> Subject<'static> {
+    Subject::new_for_pid(process::id(), None, None).unwrap()
 }
 
 /// A pidfd, and the pid, of the process at the bus's end of `connection`: the bus daemon, or
@@ -155,8 +181,20 @@ pub fn bus_name_subject(connection: &Connection) -> Subject<'static> {
 }
 
 #[tokio::test(flavor = "local")]
+async fn setups_with_any_root_serve_the_authority() {
+    for root in [Root::Me, Root::Other, Root::Nobody] {
+        let setup = Setup::new(root).await;
+
+        assert_eq!(
+            &*setup.proxy().await.backend_name().await.unwrap(),
+            "allowd"
+        );
+    }
+}
+
+#[tokio::test(flavor = "local")]
 async fn changed_reaches_the_client() {
-    let setup = Setup::new().await;
+    let setup = Setup::new(Root::Me).await;
     let proxy = setup.proxy().await;
     let mut changed = pin!(proxy.receive_changed().await.unwrap());
 

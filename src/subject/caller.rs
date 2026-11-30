@@ -45,6 +45,12 @@ impl Caller {
     pub fn name(&self) -> &UniqueName<'static> {
         &self.name
     }
+
+    /// The caller with the given uid, process and unique name.
+    #[cfg(test)]
+    pub fn new(uid: Uid, process: Option<Process>, name: UniqueName<'static>) -> Self {
+        Self { uid, process, name }
+    }
 }
 
 #[cfg(test)]
@@ -53,7 +59,7 @@ mod tests {
     use crate::{
         id::Pid,
         tests::{
-            Setup, own_uid,
+            Root, Setup, own_uid,
             subject::{failed, process_with},
         },
     };
@@ -62,7 +68,7 @@ mod tests {
 
     #[tokio::test(flavor = "local")]
     async fn the_caller_is_the_sender() {
-        let setup = Setup::new().await;
+        let setup = Setup::new(Root::Me).await;
         let name = setup.client.unique_name().unwrap();
         let call = Message::method_call("/", "CheckAuthorization")
             .sender(name)
@@ -78,7 +84,7 @@ mod tests {
 
     #[tokio::test(flavor = "local")]
     async fn a_call_without_a_sender_fails() {
-        let setup = Setup::new().await;
+        let setup = Setup::new(Root::Me).await;
         let call = Message::method_call("/", "CheckAuthorization")
             .build(&())
             .unwrap();
@@ -90,7 +96,7 @@ mod tests {
 
     #[tokio::test(flavor = "local")]
     async fn a_caller_must_be_a_connection() {
-        let setup = Setup::new().await;
+        let setup = Setup::new(Root::Me).await;
         // The name that the bus sends its own messages as, which zbus takes for a unique one.
         let call = Message::method_call("/", "CheckAuthorization")
             .sender("org.freedesktop.DBus")
