@@ -1,8 +1,14 @@
 //! The `org.freedesktop.PolicyKit1.Authority` interface.
 
+use crate::{
+    logind::Logind,
+    rules::Verdict,
+    subject::{Caller, Resolved},
+};
 use std::collections::HashMap;
 use zbus::{
-    ObjectPath, Str, Variant, message::Header, names::WellKnownName, object_server::SignalEmitter,
+    Connection, ObjectPath, Str, Variant, message::Header, names::WellKnownName,
+    object_server::SignalEmitter,
 };
 use zbus_polkit::policykit1::{
     ActionDescription, AuthorityFeatures, AuthorizationResult, CheckAuthorizationFlags, Error,
@@ -10,7 +16,33 @@ use zbus_polkit::policykit1::{
 };
 
 /// The authority, as polkit's clients see it.
-pub struct Authority;
+pub struct Authority {
+    /// The uid that is trusted as root.
+    #[cfg(test)]
+    root: u32,
+    /// The name that logind is reached at.
+    #[cfg(test)]
+    logind: zbus::names::BusName<'static>,
+}
+
+impl Authority {
+    /// The authority of the system: it trusts uid 0 as root, and reaches logind at
+    /// [`logind::NAME`](crate::logind::NAME).
+    pub fn new() -> Self {
+        Self {
+            #[cfg(test)]
+            root: 0,
+            #[cfg(test)]
+            logind: crate::logind::NAME,
+        }
+    }
+
+    /// An authority that trusts `root` as the uid of root, and reaches logind at `logind`.
+    #[cfg(test)]
+    pub fn for_tests(root: u32, logind: zbus::names::BusName<'static>) -> Self {
+        Self { root, logind }
+    }
+}
 
 #[zbus::interface(name = "org.freedesktop.PolicyKit1.Authority")]
 impl Authority {
@@ -41,28 +73,57 @@ impl Authority {
     }
 
     /// Checks whether `subject` is authorized for the action with the ID `action_id`.
+    ///
+    /// Root may check for any subject, and pass details. Anyone else may only check for a subject
+    /// of its own user, and pass none; a process must still run as the uid passed with it.
+    ///
+    /// The rules decide whether the subject is authorized, or has to authenticate, which makes the
+    /// check a challenge.
     //
     // In a 1-tuple, for zbus to send the result as one argument, a structure, as polkit declares
     // it, and libpolkit reads it: zbus sends a structure on its own as its fields.
     #[zbus(out_args("result"))]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "polkit's interface fixes five of them, and zbus passes the header and connection"
+    )]
     async fn check_authorization(
         &self,
+        #[zbus(header)] header: Header<'_>,
+        #[zbus(connection)] connection: &Connection,
         subject: Subject<'_>,
         action_id: &str,
         details: HashMap<&str, &str>,
         flags: CheckAuthorizationFlags,
         cancellation_id: &str,
-    ) -> (AuthorizationResult<'static>,) {
-        // TODO: Check whether `subject` is authorized, rather than authorize no one.
-        let _ = (subject, action_id, details, flags, cancellation_id);
+    ) -> Result<(AuthorizationResult<'static>,), Error> {
+        // Any action is checked alike, as the rules know of none.
+        let _ = action_id;
+        // Checks can't be cancelled, so the ID to cancel this one by goes unused.
+        let _ = cancellation_id;
 
-        let result = AuthorizationResult {
-            is_authorized: false,
-            is_challenge: false,
-            details: HashMap::new(),
+        let caller = Caller::of(connection, &header).await?;
+        let subject = Resolved::of(connection, &self.logind(connection), &subject).await?;
+        let has_details = !details.is_empty();
+        if !self.may_check(&caller, &subject, has_details) {
+            return Err(not_authorized(has_details));
+        }
+
+        let result = match Verdict::for_subject(subject.uid(), self.root(), flags) {
+            Verdict::Authorized => AuthorizationResult {
+                is_authorized: true,
+                is_challenge: false,
+                details: HashMap::new(),
+            },
+            // TODO: Authenticate the subject through an agent, rather than answer with a challenge.
+            Verdict::AdministratorAuthentication => AuthorizationResult {
+                is_authorized: false,
+                is_challenge: true,
+                details: result_details(&details),
+            },
         };
 
-        (result,)
+        Ok((result,))
     }
 
     /// Cancels the caller's check with `cancellation_id`.
@@ -201,6 +262,69 @@ pub const PATH: ObjectPath<'static> =
 pub const NAME: WellKnownName<'static> =
     WellKnownName::from_static_str_unchecked("org.freedesktop.PolicyKit1");
 
+impl Authority {
+    /// Whether `caller` may check for `subject`, passing details if `has_details`.
+    ///
+    /// Root may check for any subject, and pass details. Anyone else may only check for a subject
+    /// of its own user whose uid matches, as a process's uid is the caller's word, and pass no
+    /// details, which could spoof the authentication dialog.
+    fn may_check(&self, caller: &Caller, subject: &Resolved, has_details: bool) -> bool {
+        caller.uid() == self.root()
+            || (subject.uid() == caller.uid() && subject.uid_matches() && !has_details)
+    }
+
+    /// The uid that is trusted as root.
+    #[cfg(not(test))]
+    fn root(&self) -> u32 {
+        0
+    }
+
+    /// The uid that is trusted as root.
+    #[cfg(test)]
+    fn root(&self) -> u32 {
+        self.root
+    }
+
+    /// A client of logind, on `connection`.
+    #[cfg(not(test))]
+    fn logind(&self, connection: &Connection) -> Logind {
+        Logind::new(connection)
+    }
+
+    /// A client of logind, on `connection`.
+    #[cfg(test)]
+    fn logind(&self, connection: &Connection) -> Logind {
+        Logind::with_name(connection, self.logind.clone())
+    }
+}
+
+/// polkitd's error for a caller that may not check for a subject, passing details if
+/// `has_details`.
+fn not_authorized(has_details: bool) -> Error {
+    let message = if has_details {
+        "Only trusted callers (e.g. uid 0 or an action owner) can use CheckAuthorization() and \
+         pass details"
+    } else {
+        "Only trusted callers (e.g. uid 0 or an action owner) can use CheckAuthorization() for \
+         subjects belonging to other identities"
+    };
+
+    Error::NotAuthorized(message.into())
+}
+
+/// The details of the result of a check with `details`, for a subject that has to authenticate as
+/// an administrator, as polkitd tells them: the check's, and what the rules come to, as
+/// `polkit.result`.
+fn result_details(details: &HashMap<&str, &str>) -> HashMap<Str<'static>, Str<'static>> {
+    let mut result: HashMap<_, _> = details
+        .iter()
+        .map(|(&key, &value)| (Str::from(key.to_owned()), Str::from(value.to_owned())))
+        .collect();
+    result.insert("polkit.result".into(), "auth_admin".into());
+
+    result
+}
+
 /// polkitd's error for a response for an authentication with a cookie that it doesn't know.
 fn no_session_for_cookie() -> Error {
     Error::Failed("No session for cookie".into())
@@ -222,3 +346,85 @@ const VENDOR_NAME: Str<'static> = Str::from_static("The polkit project");
 /// The URL of the vendor of pkexec's action.
 const VENDOR_URL: Str<'static> =
     Str::from_static("http://www.freedesktop.org/wiki/Software/polkit/");
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::{Root, Setup, own_uid};
+    use std::process;
+    use zbus::{Message, names::UniqueName};
+
+    #[tokio::test]
+    async fn a_check_without_a_sender_fails() {
+        let setup = Setup::new(Root::Me).await;
+        let authority = Authority::for_tests(own_uid(), setup.logind.clone());
+        // The bus sets the sender of each call that it passes on, so this one bypasses it.
+        let call = Message::method_call(PATH, "CheckAuthorization")
+            .build(&())
+            .unwrap();
+        // Root's process, which a caller taken for root would be authorized for.
+        let subject = Subject::new_for_pid(process::id(), None, None).unwrap();
+
+        let result = authority
+            .check_authorization(
+                call.header(),
+                &setup.client,
+                subject,
+                "org.freedesktop.policykit.exec",
+                HashMap::new(),
+                CheckAuthorizationFlags::empty(),
+                "",
+            )
+            .await;
+
+        assert_eq!(result, Err(Error::Failed("The call has no sender".into())));
+    }
+
+    #[test]
+    fn root_may_check_for_anyone() {
+        // For another user's subject, which doesn't match, with details.
+        assert!(authority().may_check(&caller(ROOT), &subject(UID, false), true));
+    }
+
+    #[test]
+    fn a_user_may_check_for_itself() {
+        assert!(authority().may_check(&caller(UID), &subject(UID, true), false));
+    }
+
+    #[test]
+    fn a_user_may_not_check_with_details() {
+        assert!(!authority().may_check(&caller(UID), &subject(UID, true), true));
+    }
+
+    #[test]
+    fn a_user_may_not_check_for_a_subject_that_does_not_match() {
+        assert!(!authority().may_check(&caller(UID), &subject(UID, false), false));
+    }
+
+    #[test]
+    fn a_user_may_not_check_for_another_user() {
+        // Root, whom a mix-up of the caller with the subject would let anyone check for.
+        assert!(!authority().may_check(&caller(UID), &subject(ROOT, true), false));
+    }
+
+    /// An authority that trusts [`ROOT`] as root.
+    fn authority() -> Authority {
+        Authority::new()
+    }
+
+    /// A caller of the user with the given uid.
+    fn caller(uid: u32) -> Caller {
+        Caller::new(uid, None, UniqueName::from_static_str_unchecked(":1.1"))
+    }
+
+    /// A subject of the user with the given uid, which matches if `uid_matches`.
+    fn subject(uid: u32, uid_matches: bool) -> Resolved {
+        Resolved::new(uid, uid_matches, None, None)
+    }
+
+    /// The uid trusted as root.
+    const ROOT: u32 = 0;
+
+    /// The uid of a user other than root.
+    const UID: u32 = 1000;
+}

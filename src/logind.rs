@@ -146,13 +146,15 @@ const NO_USER_FOR_PID: ErrorName<'static> =
 #[cfg(test)]
 mod tests {
     use super::{Logind, NAME};
-    use crate::tests::{OTHER_UID, PID_IN_C2, PID_OF_OTHER_USER, PID_OF_OWN_USER, Setup, own_uid};
+    use crate::tests::{
+        OTHER_UID, PID_IN_C2, PID_OF_OTHER_USER, PID_OF_OWN_USER, Root, Setup, own_uid,
+    };
     use std::process;
     use zbus::{Connection, ObjectPath};
 
     #[tokio::test]
     async fn a_session_is_found_by_id() {
-        let setup = Setup::new().await;
+        let setup = Setup::new(Root::Me).await;
 
         let found = logind(&setup).session("c1").await.unwrap();
 
@@ -161,7 +163,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_session_knows_its_user() {
-        let setup = Setup::new().await;
+        let setup = Setup::new(Root::Me).await;
         let c2 = logind(&setup).session("c2").await.unwrap();
 
         let uid = logind(&setup).session_uid(&c2).await.unwrap();
@@ -173,7 +175,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_process_is_in_its_session() {
-        let setup = Setup::new().await;
+        let setup = Setup::new(Root::Me).await;
 
         let found = logind(&setup)
             .session_of_process(process::id())
@@ -187,7 +189,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_process_outside_sessions_is_in_its_users_display_session() {
-        let setup = Setup::new().await;
+        let setup = Setup::new(Root::Me).await;
 
         let found = logind(&setup)
             .session_of_process(PID_OF_OWN_USER)
@@ -199,7 +201,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_user_without_display_has_no_session() {
-        let setup = Setup::new().await;
+        let setup = Setup::new(Root::Me).await;
 
         let found = logind(&setup)
             .session_of_process(PID_OF_OTHER_USER)
@@ -211,7 +213,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_process_of_no_user_has_no_session() {
-        let setup = Setup::new().await;
+        let setup = Setup::new(Root::Me).await;
 
         let found = logind(&setup).session_of_process(u32::MAX).await.unwrap();
 
@@ -220,7 +222,7 @@ mod tests {
 
     #[tokio::test]
     async fn pid_0_has_no_session() {
-        let setup = Setup::new().await;
+        let setup = Setup::new(Root::Me).await;
 
         let found = logind(&setup).session_of_process(0).await.unwrap();
 
