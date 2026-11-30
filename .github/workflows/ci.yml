@@ -29,6 +29,19 @@ jobs:
       - name: Run the tests
         run: dbus-run-session --config-file .github/dbus-session.conf -- cargo --locked test
 
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      # The tests turn on the features that only the dev-dependencies ask for, such as zbus_polkit's
+      # `agent`, which a build for users goes without.
+      - name: Build as users do
+        run: cargo --locked build
+
   msrv:
     runs-on: ubuntu-latest
     timeout-minutes: 30
