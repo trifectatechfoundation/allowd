@@ -15,6 +15,8 @@ the humans they work for. Above all:
   module that other modules build on, which keeps them out of the changelog.
 - **Never add AI-workflow artifacts, such as design docs and implementation plans, to the
   repository**: the sessions that the pull requests link to already record them.
+- **Make changes to the security-critical parts (see [below](#project-overview)) in commits of
+  their own**, and list those commits in the pull request's description, for a human to review.
 - **Disclose the AI's help in every commit**, with this trailer and no `Co-Authored-By`:
 
   ```
@@ -35,13 +37,33 @@ allowd is never capitalized.
 The crate is a single binary, `allowd` (`src/main.rs`), for now; polkit's helper binaries will
 follow. It runs on [tokio], and talks D-Bus through [zbus], with its tokio backend.
 
-The `authority` module serves the `org.freedesktop.PolicyKit1.Authority` interface, with stubs for
-its checks and its authentication agents for now.
+The modules:
+
+- `authority`: the `org.freedesktop.PolicyKit1.Authority` interface, with `agents` (registered
+  authentication agents) and `authentication` (authenticating through them).
+- `subject`: callers and subjects, resolved to users and processes, with `caller` (the callers of
+  the authority), `resolved` (the subjects that they ask about) and `process` (their processes).
+- `proc`: reads processes, through pidfds and `/proc`.
+- `logind`: a minimal client of logind.
+- `userdb`: a minimal client of userdb, systemd's user and group database, over Varlink.
+- `rules`: the hard-coded rules that decide whether a subject is authorized.
+- `cookie`: the cookies of authentications.
 
 The tests run on the session bus, share it with each other and own no well-known names: they reach
-the authority at its unique name. `src/tests` holds the end-to-end tests and their shared setup.
-CI runs the tests on the current Linux, systemd and D-Bus, and in a VM on the oldest that allowd
-supports (see the README's requirements).
+the authority and a fake logind at their unique names, and fake userdbs at sockets of their own.
+`src/tests` holds the end-to-end tests, their shared setup and the fakes; the modules have tests
+of their own too. The tests that only need records that every system has, such as root's, use the
+real userdb, unless the `ALLOWD_FAKE_USERDB` environment variable has them use a fake; without
+userdbd, they fail unless it's set. CI runs the tests both ways, on the current Linux, systemd and
+D-Bus, and in a VM on the oldest that allowd supports (see the README's requirements).
+
+Take care when changing the security-critical parts: the resolution of subjects and callers
+(`/proc`, pidfds, bus credentials, logind), the rule on who may check on behalf of whom, the
+registration of agents, the validation of agents' responses, cookies, the lookup of the
+administrators, and the uid that allowd trusts as root, the bus name that it reaches logind at and
+the socket that it reaches userdb at (0, `org.freedesktop.login1` and
+`/run/systemd/userdb/io.systemd.Multiplexer`, which only tests change, through
+`Authority::for_tests`).
 
 [polkit]: https://github.com/polkit-org/polkit
 [tokio]: https://tokio.rs
@@ -55,6 +77,7 @@ cargo build
 cargo build --release
 
 # Test (needs a D-Bus session bus; `dbus-run-session -- cargo test` starts one where there's none)
+# and systemd-userdbd, unless `ALLOWD_FAKE_USERDB=1` has the tests use a fake userdb instead
 cargo test
 
 # Format (nightly rustfmt) and lint
