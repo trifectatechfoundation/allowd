@@ -2,6 +2,7 @@
 
 mod authority;
 mod id;
+mod rules;
 mod userdb;
 
 use authority::{Authority, NAME, PATH};
