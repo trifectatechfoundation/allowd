@@ -6,7 +6,7 @@
 
 use futures_util::{Stream, StreamExt};
 use serde::Deserialize;
-use std::{fmt, path::Path, pin::pin};
+use std::{fmt, io, path::Path, pin::pin};
 use zlink::{ReplyError, proxy, tokio::unix};
 
 /// A connection to a userdb service.
@@ -131,6 +131,20 @@ pub enum Error {
     Reply(UserdbError),
 }
 
+impl Error {
+    /// Whether this is the error of a connection to a userdb service that doesn't run.
+    pub fn is_not_running(&self) -> bool {
+        let Self::Call(zlink::Error::Io(e)) = self else {
+            return false;
+        };
+
+        matches!(
+            e.kind(),
+            io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+        )
+    }
+}
+
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -209,7 +223,7 @@ pub enum UserdbError {
 mod tests {
     use super::*;
     use crate::tests::fake_userdb::{self, GroupRecord, UserRecord};
-    use std::{env, io};
+    use std::env;
 
     #[tokio::test]
     async fn users_are_found_by_uid_and_by_name() {
