@@ -1,7 +1,11 @@
 //! allowd, an authorization daemon that is compatible with polkit.
 
+#[cfg(not(target_os = "linux"))]
+compile_error!("allowd runs only on Linux: it reads processes through pidfds and `/proc`");
+
 mod authority;
 mod id;
+mod proc;
 mod rules;
 mod userdb;
 

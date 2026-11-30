@@ -10,7 +10,10 @@ mod stubs;
 
 use crate::authority::{Authority, PATH};
 use futures_util::StreamExt;
-use std::pin::pin;
+use std::{
+    os::fd::{AsFd, OwnedFd},
+    pin::pin,
+};
 use zbus::{Connection, connection, object_server::InterfaceRef};
 use zbus_polkit::policykit1::AuthorityProxy;
 
@@ -47,6 +50,33 @@ impl Setup {
             .await
             .unwrap()
     }
+}
+
+/// The real uid of the test.
+pub fn own_uid() -> u32 {
+    // SAFETY: `getuid` takes nothing, and can't fail.
+    unsafe { libc::getuid() }
+}
+
+/// A pidfd, and the pid, of the process at the bus's end of `connection`: the bus daemon, or
+/// systemd where it listens for the bus. The process is the test's user's, as the tests that use
+/// it expect.
+pub async fn bus_pidfd(connection: &Connection) -> (OwnedFd, u32) {
+    let credentials = connection.peer_creds().await.unwrap();
+    let pidfd = credentials
+        .process_fd()
+        .expect("the bus gives no pidfd")
+        .as_fd()
+        .try_clone_to_owned()
+        .unwrap();
+    let pid = credentials.process_id().expect("the bus gives no pid");
+    assert_eq!(
+        credentials.unix_user_id(),
+        Some(own_uid()),
+        "the bus isn't the test's user's"
+    );
+
+    (pidfd, pid)
 }
 
 #[tokio::test(flavor = "local")]

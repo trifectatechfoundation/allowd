@@ -25,6 +25,12 @@ on a test machine (see [Trying it out](#trying-it-out)).
   of existing rules, and evaluate requests against it.
 - Study how existing rules could be migrated to the new format automatically.
 
+## Requirements
+
+allowd needs Linux 6.13 or later: it finds out which process a pidfd refers to, and who runs it,
+through the `PIDFD_GET_INFO` ioctl, which Linux has from 6.13 on. An older kernel works too if the
+ioctl is backported to it, as it is to CentOS Stream 10's 6.12.
+
 ## Building
 
 ```bash
