@@ -148,6 +148,14 @@ than waiting for the CI servers to run tests for you.
 cargo test
 ```
 
+The tests need a D-Bus session bus, which they share with each other, so they own no well-known
+names. Where your session has none (in a container or over SSH, for instance), have
+`dbus-run-session` start one for them:
+
+```sh
+dbus-run-session -- cargo test
+```
+
 Also please ensure that code is formatted correctly by running:
 
 ```sh

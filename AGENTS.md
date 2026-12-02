@@ -45,7 +45,7 @@ follow. It runs on [tokio], and talks D-Bus through [zbus], with its tokio backe
 cargo build
 cargo build --release
 
-# Test
+# Test (needs a D-Bus session bus; `dbus-run-session -- cargo test` starts one where there's none)
 cargo test
 
 # Format (nightly rustfmt) and lint
