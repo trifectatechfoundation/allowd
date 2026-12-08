@@ -16,16 +16,22 @@ env:
 jobs:
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Install the D-Bus daemon
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y dbus
       - name: Run the tests
-        run: cargo --locked test
+        run: dbus-run-session --config-file .github/dbus-session.conf -- cargo --locked test
 
   msrv:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -40,8 +46,12 @@ jobs:
           rustup toolchain install "$MSRV" --profile minimal
           rustup override set "$MSRV"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Install the D-Bus daemon
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y dbus
       - name: Run the tests with the MSRV
-        run: cargo --locked test
+        run: dbus-run-session --config-file .github/dbus-session.conf -- cargo --locked test
 
   fmt:
     runs-on: ubuntu-latest

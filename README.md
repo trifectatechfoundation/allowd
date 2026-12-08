@@ -13,7 +13,9 @@ JavaScript engine, with policy rules that are simpler to write and to evaluate.
 
 ## Status
 
-allowd is in early development: it doesn't do anything useful yet.
+allowd is in early development. It serves polkit's Authority interface, with stubs where it would
+decide anything: no one is authorized for anything. That's enough to see polkit's tools talk to it
+on a test machine (see [Trying it out](#trying-it-out)).
 
 ## The plan
 
@@ -27,6 +29,46 @@ allowd is in early development: it doesn't do anything useful yet.
 
 ```bash
 cargo build --release
+```
+
+## Trying it out
+
+**Only on a test machine.** While allowd runs, it is the system's authority, and it authorizes no
+one, root included: whatever needs polkit's authorization is refused. It knows of no actions but
+pkexec's own, `org.freedesktop.policykit.exec`.
+
+Build allowd and install it where the `polkitd` user can run it, as the system bus only lets that
+user own `org.freedesktop.PolicyKit1`:
+
+```bash
+cargo build --release
+sudo install -D -m 755 target/release/allowd /usr/local/libexec/allowd
+sudo systemctl stop polkit
+sudo -u polkitd /usr/local/libexec/allowd --replace
+```
+
+`--replace` takes the name over from polkitd, which makes polkitd exit, should D-Bus activation
+have started it again in between. Without `--replace`, allowd exits with an error if the name is
+taken. Then, in another terminal:
+
+```bash
+pkaction --verbose
+busctl --system get-property org.freedesktop.PolicyKit1 /org/freedesktop/PolicyKit1/Authority \
+    org.freedesktop.PolicyKit1.Authority BackendName
+pkcheck --action-id org.freedesktop.policykit.exec --process $$
+pkexec id
+```
+
+`pkaction` lists pkexec's action, and `busctl` tells that the authority is allowd. `pkcheck` prints
+`Not authorized.`, and pkexec refuses to run `id`, as no one is authorized.
+
+Stop allowd with Ctrl+C. polkitd stays down until something next asks for
+`org.freedesktop.PolicyKit1`, which D-Bus activation then starts it for. To check, or to bring it
+back right away:
+
+```bash
+systemctl status polkit
+sudo systemctl start polkit
 ```
 
 ## Contributing

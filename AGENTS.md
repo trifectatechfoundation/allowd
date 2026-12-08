@@ -35,6 +35,12 @@ allowd is never capitalized.
 The crate is a single binary, `allowd` (`src/main.rs`), for now; polkit's helper binaries will
 follow. It runs on [tokio], and talks D-Bus through [zbus], with its tokio backend.
 
+The `authority` module serves the `org.freedesktop.PolicyKit1.Authority` interface, with stubs for
+its checks and its authentication agents for now.
+
+The tests run on the session bus, share it with each other and own no well-known names: they reach
+the authority at its unique name. `src/tests` holds the end-to-end tests and their shared setup.
+
 [polkit]: https://github.com/polkit-org/polkit
 [tokio]: https://tokio.rs
 [zbus]: https://github.com/z-galaxy/zbus
@@ -46,7 +52,7 @@ follow. It runs on [tokio], and talks D-Bus through [zbus], with its tokio backe
 cargo build
 cargo build --release
 
-# Test
+# Test (needs a D-Bus session bus; `dbus-run-session -- cargo test` starts one where there's none)
 cargo test
 
 # Format (nightly rustfmt) and lint
