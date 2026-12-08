@@ -11,8 +11,9 @@ the humans they work for. Above all:
   body on what changed and why. The human author rewords most of them, so leave out long
   explanations, and lists of the files or items that changed.
 - **Commit messages follow the Conventional Commits**, with the description in lowercase, as
-  `CONTRIBUTING.md` describes. Use `chore` for AI-workflow artifacts, such as design docs and
-  implementation plans, which keeps them out of the changelog.
+  `CONTRIBUTING.md` describes.
+- **Never add AI-workflow artifacts, such as design docs and implementation plans, to the
+  repository**: the sessions that the commits link to already record them.
 - **Disclose the AI's help in every commit**, with these trailers and no `Co-Authored-By`:
 
   ```
