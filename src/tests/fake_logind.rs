@@ -1,5 +1,9 @@
 //! A fake logind, for the tests that need sessions and users.
 
+use std::{
+    pin::Pin,
+    sync::{Arc, Mutex},
+};
 use zbus::{
     Connection, DBusError, ObjectPath, OwnedObjectPath, connection, fdo::DBusProxy, message::Header,
 };
@@ -8,11 +12,18 @@ use zbus::{
 pub struct FakeLogind {
     sessions: Vec<FakeSession>,
     users: Vec<FakeUser>,
+    stall: Stall,
 }
 
 impl FakeLogind {
-    pub fn new(sessions: Vec<FakeSession>, users: Vec<FakeUser>) -> Self {
-        Self { sessions, users }
+    /// A fake logind with the sessions and users, whose answers to `GetSessionByPID` wait for
+    /// `stall`.
+    pub fn new(sessions: Vec<FakeSession>, users: Vec<FakeUser>, stall: Stall) -> Self {
+        Self {
+            sessions,
+            users,
+            stall,
+        }
     }
 
     /// Serves the manager, and the session and user objects, on a session bus connection of its
@@ -60,6 +71,7 @@ impl FakeLogind {
 
     #[zbus(name = "GetSessionByPID")]
     async fn get_session_by_pid(&self, pid: u32) -> Result<OwnedObjectPath, LogindError> {
+        self.stall.wait().await;
         match self
             .sessions
             .iter()
@@ -134,6 +146,32 @@ impl FakeLogind {
         }
     }
 }
+
+/// What the fake logind waits for before it answers its next `GetSessionByPID`, once a test arms
+/// it: the test's way to act while a call that looks a process's session up is under way.
+#[derive(Clone, Default)]
+pub struct Stall(Arc<Mutex<Option<Until>>>);
+
+impl Stall {
+    /// Has the next answer to `GetSessionByPID` wait until `until` is done.
+    pub fn arm<F>(&self, until: F)
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        *self.0.lock().unwrap() = Some(Box::pin(until));
+    }
+
+    /// Waits until what the stall is armed with is done, and disarms it.
+    async fn wait(&self) {
+        let until = self.0.lock().unwrap().take();
+        if let Some(until) = until {
+            until.await;
+        }
+    }
+}
+
+/// What a [`Stall`] is armed with.
+type Until = Pin<Box<dyn Future<Output = ()> + Send>>;
 
 /// A session of the fake logind.
 pub struct FakeSession {
