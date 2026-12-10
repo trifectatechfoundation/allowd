@@ -26,6 +26,29 @@ impl Process {
         self.pid
     }
 
+    /// The process with the given pid and start time.
+    #[cfg(test)]
+    pub fn new(pid: Pid, start_time: u64) -> Self {
+        Self { pid, start_time }
+    }
+
+    /// Fails if the process has exited, or if its pid now belongs to another process. The error is
+    /// the one that resolving a subject of the process fails with.
+    ///
+    /// Call it after looking something up by the process's pid, such as its session. If the pid
+    /// still belongs to the process afterwards, it did throughout the lookup, since a pid stays
+    /// with its process until the process is reaped.
+    pub fn ensure_unchanged(&self) -> Result<(), Error> {
+        let start_time = ProcessEntry::new(self.pid)
+            .start_time()
+            .map_err(|e| Unread::of_pid(self.pid, e))?;
+        if start_time != self.start_time {
+            return Err(replaced(self.pid));
+        }
+
+        Ok(())
+    }
+
     /// Identifies the process of the connection with the given credentials, by their `ProcessFD`.
     /// Their `ProcessID` isn't used: by the time it's read, another process can have the pid.
     ///
@@ -96,12 +119,6 @@ impl Process {
         }
 
         Ok((process, real_uid))
-    }
-
-    /// The process with the given pid and start time.
-    #[cfg(test)]
-    pub fn new(pid: Pid, start_time: u64) -> Self {
-        Self { pid, start_time }
     }
 }
 
@@ -231,6 +248,36 @@ mod tests {
         let error = Process::of_credentials(&mut Live, &credentials).err();
 
         assert_eq!(error, Some(failed("Cannot read the pidfd: not a pidfd")));
+    }
+
+    #[test]
+    fn a_process_that_is_still_there_is_unchanged() {
+        assert_eq!(
+            process_with(Pid::new(process::id())).ensure_unchanged(),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn a_process_whose_pid_has_another_start_time_has_been_replaced() {
+        let pid = Pid::new(process::id());
+        let process = Process::new(pid, ProcessEntry::new(pid).start_time().unwrap() + 1);
+
+        assert_eq!(
+            process.ensure_unchanged(),
+            Err(failed(&format!("process with PID {pid} has been replaced")))
+        );
+    }
+
+    #[test]
+    fn a_process_that_has_gone_is_not_found() {
+        let pid = Pid::new(u32::MAX);
+        let process = Process::new(pid, 1);
+
+        assert_eq!(
+            process.ensure_unchanged(),
+            Err(failed(&format!("Process with PID {pid} not found")))
+        );
     }
 
     #[test]
