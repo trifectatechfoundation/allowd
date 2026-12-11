@@ -6,28 +6,32 @@
 
 mod agents;
 mod authentication;
+mod cancellation;
 mod checks;
 mod fake_logind;
 pub mod fake_userdb;
 mod properties;
-mod stubs;
 
 use crate::authority::{Authority, PATH};
 use fake_logind::{FakeLogind, FakeSession, FakeUser, Stall};
 use fake_userdb::{GroupRecord, UserRecord};
-use futures_util::StreamExt;
+use futures_util::{FutureExt, Stream, StreamExt};
 use std::{
+    fmt::Debug,
     fs,
     os::{
         fd::{AsFd, OwnedFd},
         unix::fs::MetadataExt,
     },
     path::{Path, PathBuf},
-    pin::pin,
+    pin::{Pin, pin},
     process,
     sync::OnceLock,
 };
-use zbus::{Connection, Message, fdo::DBusProxy, names::BusName, object_server::InterfaceRef};
+use zbus::{
+    Connection, MatchRule, Message, MessageStream, fdo::DBusProxy, message, names::BusName,
+    object_server::InterfaceRef,
+};
 use zbus_polkit::policykit1::{AuthorityProxy, Subject};
 
 /// An authority and a fake logind served on the session bus, and a client connected to them.
@@ -249,6 +253,42 @@ pub fn bus_name_subject(connection: &Connection) -> Subject<'static> {
     Subject::new_for_message_header(&call.header())
         .unwrap()
         .try_into_owned()
+        .unwrap()
+}
+
+/// Runs `check` until `until` is done, which must be before the check ends, and tells what `until`
+/// came to.
+pub async fn while_checking<F, U>(check: Pin<&mut F>, until: U) -> U::Output
+where
+    F: Future,
+    F::Output: Debug,
+    U: Future,
+{
+    tokio::select! {
+        biased;
+        result = check => panic!("the check ended first: {result:?}"),
+        output = until => output,
+    }
+}
+
+/// The next item of `stream`, if it's there already.
+pub fn next_now<S>(mut stream: Pin<&mut S>) -> Option<S::Item>
+where
+    S: Stream,
+{
+    stream.next().now_or_never().flatten()
+}
+
+/// The calls of the method `member`, as they reach `connection`.
+pub async fn calls(connection: &Connection, member: &'static str) -> MessageStream {
+    let rule = MatchRule::builder()
+        .msg_type(message::Type::MethodCall)
+        .member(member)
+        .build()
+        .unwrap();
+
+    MessageStream::for_match_rule(rule, connection, None)
+        .await
         .unwrap()
 }
 

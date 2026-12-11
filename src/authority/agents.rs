@@ -70,13 +70,14 @@ impl Agents {
     /// unique name `owner`.
     ///
     /// Its authentications in progress end: they take no more responses, and don't succeed,
-    /// even if they took one before.
+    /// even if they took one before. They're handed back, for the caller to have the agent
+    /// cancel them: this sends nothing to the agent.
     pub fn unregister(
         &self,
         scope: &Scope,
         owner: &UniqueName<'_>,
         path: &str,
-    ) -> Result<Unregistered, Error> {
+    ) -> Result<Vec<Asked>, Error> {
         let mut guard = self.lock();
         let registry = &mut *guard;
         let registered = &mut registry.agents;
@@ -96,9 +97,16 @@ impl Agents {
             registration,
             ..
         } = registered.swap_remove(index);
-        let cookies = registry.abandon(registration);
+        let asked = registry
+            .abandon(registration)
+            .into_iter()
+            .map(|cookie| Asked {
+                proxy: proxy.clone(),
+                cookie,
+            })
+            .collect();
 
-        Ok(Unregistered { proxy, cookies })
+        Ok(asked)
     }
 
     /// Forgets the agents of the connection with the unique name `owner`, which has left the bus,
@@ -288,12 +296,32 @@ impl Agent {
     }
 }
 
-/// An agent that was unregistered.
-pub struct Unregistered {
+/// An authentication that an agent was asked for, which the agent can be told to cancel.
+pub struct Asked {
     /// The agent, at the connection and path that it registered.
-    pub proxy: AuthenticationAgentProxy<'static>,
-    /// The cookies of the authentications that it had in progress, which are to be cancelled.
-    pub cookies: Vec<Cookie>,
+    proxy: AuthenticationAgentProxy<'static>,
+    cookie: Cookie,
+}
+
+impl Asked {
+    /// The authentication with `cookie`, which `agent` is asked for.
+    pub fn new(agent: &Agent, cookie: Cookie) -> Self {
+        Self {
+            proxy: agent.proxy.clone(),
+            cookie,
+        }
+    }
+
+    /// Has the agent cancel the authentication, without waiting for it to answer.
+    ///
+    /// The agent can be waiting itself for the call that has it cancel, as one that unregisters
+    /// with a blocking call is.
+    pub async fn cancel(&self) -> zbus::Result<()> {
+        self.proxy
+            .inner()
+            .call_noreply("CancelAuthentication", &(self.cookie.as_str(),))
+            .await
+    }
 }
 
 /// An authentication in progress, which takes responses until it ends: when it's asked whether
@@ -456,11 +484,14 @@ mod tests {
         let _other = agents.begin(Cookie::new().unwrap(), &other, &[0]).unwrap();
         let owner = connection.unique_name().unwrap();
 
-        let unregistered = agents.unregister(&scope, owner, PATH.as_str()).unwrap();
+        let asked = agents.unregister(&scope, owner, PATH.as_str()).unwrap();
 
-        assert_eq!(*unregistered.proxy.inner().path(), PATH);
         // Those of its own authentications in progress alone.
-        assert_eq!(unregistered.cookies, [cookie]);
+        let [asked] = &asked[..] else {
+            panic!("{} authentications asked for", asked.len());
+        };
+        assert_eq!(*asked.proxy.inner().path(), PATH);
+        assert_eq!(asked.cookie, cookie);
         assert!(agents.for_session(&session_path("c1")).is_none());
     }
 
@@ -477,9 +508,9 @@ mod tests {
         register(&agents, &staying, scope.clone(), false).await;
         let owner = staying.unique_name().unwrap();
 
-        let unregistered = agents.unregister(&scope, owner, PATH.as_str()).unwrap();
+        let asked = agents.unregister(&scope, owner, PATH.as_str()).unwrap();
 
-        assert!(unregistered.cookies.is_empty());
+        assert!(asked.is_empty());
     }
 
     #[tokio::test]
@@ -626,8 +657,9 @@ mod tests {
 
             match ending {
                 Ending::Unregistered => {
-                    let unregistered = agents.unregister(&scope, owner, PATH.as_str()).unwrap();
-                    assert_eq!(unregistered.cookies, [cookie]);
+                    let asked = agents.unregister(&scope, owner, PATH.as_str()).unwrap();
+                    let cookies: Vec<_> = asked.iter().map(|asked| asked.cookie).collect();
+                    assert_eq!(cookies, [cookie]);
                 }
                 Ending::Forgotten => assert!(agents.forget(owner)),
                 Ending::Withdrawn => agents.withdraw(registration),

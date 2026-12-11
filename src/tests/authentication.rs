@@ -7,21 +7,21 @@
 //! authorized outright otherwise.
 
 use super::{
-    OTHER_UID, Root, Setup, bus_name_subject, bus_pidfd, own_process, own_session, own_uid,
+    OTHER_UID, Root, Setup, bus_name_subject, bus_pidfd, calls, next_now, own_process, own_session,
+    own_uid, while_checking,
 };
 use crate::{proc::ProcessEntry, rules};
-use futures_util::{FutureExt, Stream, StreamExt};
 use std::{
     collections::HashMap,
     fmt::Debug,
     future::pending,
     mem,
-    pin::{Pin, pin},
+    pin::pin,
     process::{self, Command},
     sync::Arc,
 };
 use tokio::sync::watch;
-use zbus::{Connection, MatchRule, MessageStream, ObjectPath, Str, Variant, message};
+use zbus::{Connection, ObjectPath, Str, Variant, message};
 use zbus_polkit::policykit1::{
     AuthorityProxy, AuthorizationResult, CheckAuthorizationFlags, Error, Identity, Subject,
     agent::{self, Agent},
@@ -664,13 +664,7 @@ async fn unregistering_an_agent_cancels_its_authentications() {
     }];
     let agent = TestAgent::register(&setup, &setup.client, AGENT, &own_session(), replies).await;
     // The cancellations, as they reach the agent's connection.
-    let rule = MatchRule::builder()
-        .msg_type(message::Type::MethodCall)
-        .member("CancelAuthentication")
-        .build()
-        .unwrap();
-    let cancellations = MessageStream::for_match_rule(rule, &setup.client, None);
-    let mut cancellations = pin!(cancellations.await.unwrap());
+    let mut cancellations = pin!(calls(&setup.client, "CancelAuthentication").await);
     let mut check = pin!(check(&setup));
     while_checking(check.as_mut(), agent.asked(1)).await;
 
@@ -752,7 +746,7 @@ async fn an_agent_that_leaves_the_bus_fails_its_authentications() {
 
 /// An authentication agent that records the requests that it gets, and answers each as the test
 /// tells it to.
-struct TestAgent {
+pub(super) struct TestAgent {
     /// What it does with its requests, in their order: the last reply for any after them.
     replies: Vec<Reply>,
     /// The authority, as polkit's helper reaches it: on a connection of the helper's own, as the
@@ -765,7 +759,7 @@ struct TestAgent {
 impl TestAgent {
     /// Serves an agent that answers its requests with `replies` at `path` of `connection`, and
     /// registers it from there for `subject`.
-    async fn register(
+    pub(super) async fn register(
         setup: &Setup,
         connection: &Connection,
         path: ObjectPath<'static>,
@@ -776,7 +770,7 @@ impl TestAgent {
     }
 
     /// Same as [`TestAgent::register`], on the setup's client, for a fallback agent.
-    async fn register_fallback(
+    pub(super) async fn register_fallback(
         setup: &Setup,
         path: ObjectPath<'static>,
         subject: &Subject<'_>,
@@ -787,7 +781,7 @@ impl TestAgent {
 
     /// Same as [`TestAgent::register`], on the setup's client, for an agent that ignores
     /// `CancelAuthentication`.
-    async fn register_deaf(
+    pub(super) async fn register_deaf(
         setup: &Setup,
         path: ObjectPath<'static>,
         subject: &Subject<'_>,
@@ -797,12 +791,12 @@ impl TestAgent {
     }
 
     /// The requests that it has had.
-    fn requests(&self) -> Vec<agent::Request<'static>> {
+    pub(super) fn requests(&self) -> Vec<agent::Request<'static>> {
         self.state.borrow().requests.clone()
     }
 
     /// Takes the outcomes of the responses that it has made.
-    fn responses(&self) -> Vec<Result<(), Error>> {
+    pub(super) fn responses(&self) -> Vec<Result<(), Error>> {
         let mut responses = Vec::new();
         self.state
             .send_modify(|state| responses = mem::take(&mut state.responses));
@@ -811,17 +805,17 @@ impl TestAgent {
     }
 
     /// Waits until it has had `count` requests.
-    async fn asked(&self, count: usize) {
+    pub(super) async fn asked(&self, count: usize) {
         self.until(|state| state.requests.len() >= count).await;
     }
 
     /// Waits until it has made `count` responses, of those not taken yet.
-    async fn responded(&self, count: usize) {
+    pub(super) async fn responded(&self, count: usize) {
         self.until(|state| state.responses.len() >= count).await;
     }
 
     /// Releases the requests that wait for it.
-    fn release(&self) {
+    pub(super) fn release(&self) {
         self.state.send_modify(|state| state.released = true);
     }
 
@@ -973,14 +967,14 @@ impl Deaf {
 
 /// What a [`TestAgent`] does with a request: the responses that it makes, in turn, as polkit's
 /// helper would, and then how it answers.
-struct Reply {
-    responses: Vec<Response>,
-    answer: Answer,
+pub(super) struct Reply {
+    pub(super) responses: Vec<Response>,
+    pub(super) answer: Answer,
 }
 
 /// How a [`TestAgent`] answers a request, once it has made its responses.
 #[derive(Clone, Copy)]
-enum Answer {
+pub(super) enum Answer {
     /// Success, whatever came of the responses.
     Done,
     /// `Cancelled`, as an agent whose user dismissed it.
@@ -995,7 +989,7 @@ enum Answer {
 
 /// A response of polkit's helper, as a [`TestAgent`] makes it.
 #[derive(Clone)]
-struct Response {
+pub(super) struct Response {
     method: Method,
     /// The cookie, made from the request's.
     cookie: fn(&str) -> String,
@@ -1036,7 +1030,7 @@ impl Response {
 
 /// The methods that polkit's helper responds by.
 #[derive(Clone, Copy, Debug)]
-enum Method {
+pub(super) enum Method {
     /// `AuthenticationAgentResponse`, which passes no uid.
     Response,
     /// `AuthenticationAgentResponse2`, which polkit's setuid helper calls.
@@ -1049,7 +1043,7 @@ enum Method {
 /// The agent's process, as a [`TestAgent`] passes it with `…3`. A process of the test's user
 /// stands in for it.
 #[derive(Clone, Copy, Debug)]
-enum AgentProcess {
+pub(super) enum AgentProcess {
     /// The bus's process, by a pidfd.
     Pidfd,
     /// The test's process, by its pid, and its start time.
@@ -1118,7 +1112,7 @@ impl Drop for Child {
 }
 
 /// A reply that makes a response by `method` (see [`response`]), and then succeeds.
-fn respond(method: Method) -> Reply {
+pub(super) fn respond(method: Method) -> Reply {
     Reply {
         responses: vec![response(method)],
         answer: Answer::Done,
@@ -1127,35 +1121,13 @@ fn respond(method: Method) -> Reply {
 
 /// A response by `method`, with the request's cookie, for an agent of the test's user, that root
 /// authenticated.
-fn response(method: Method) -> Response {
+pub(super) fn response(method: Method) -> Response {
     Response {
         method,
         cookie: str::to_owned,
         uid: own_uid(),
         identity: Identity::new_for_unix_user(0),
     }
-}
-
-/// Runs `check` until `until` is done, which must be before the check ends.
-async fn while_checking<F, U>(check: Pin<&mut F>, until: U)
-where
-    F: Future,
-    F::Output: Debug,
-    U: Future<Output = ()>,
-{
-    tokio::select! {
-        biased;
-        result = check => panic!("the check ended first: {result:?}"),
-        () = until => (),
-    }
-}
-
-/// The next item of `stream`, if it's there already.
-fn next_now<S>(mut stream: Pin<&mut S>) -> Option<S::Item>
-where
-    S: Stream,
-{
-    stream.next().now_or_never().flatten()
 }
 
 /// Checks whether the test's process is authorized for [`ACTION_ID`], without details and with
@@ -1193,7 +1165,7 @@ async fn other_users_process(setup: &Setup) -> Subject<'static> {
 }
 
 /// The result for a subject that is authorized.
-fn authorized() -> AuthorizationResult<'static> {
+pub(super) fn authorized() -> AuthorizationResult<'static> {
     AuthorizationResult {
         is_authorized: true,
         is_challenge: false,
@@ -1202,7 +1174,7 @@ fn authorized() -> AuthorizationResult<'static> {
 }
 
 /// The result for a subject that didn't authenticate.
-fn unauthorized() -> AuthorizationResult<'static> {
+pub(super) fn unauthorized() -> AuthorizationResult<'static> {
     AuthorizationResult {
         is_authorized: false,
         is_challenge: false,
@@ -1223,7 +1195,7 @@ fn dismissed() -> AuthorizationResult<'static> {
 }
 
 /// The result for a subject that could authenticate, without an agent to ask it.
-fn challenge() -> AuthorizationResult<'static> {
+pub(super) fn challenge() -> AuthorizationResult<'static> {
     AuthorizationResult {
         is_authorized: false,
         is_challenge: true,
@@ -1238,12 +1210,12 @@ fn auth_admin() -> HashMap<Str<'static>, Str<'static>> {
 }
 
 /// A `Failed` error with the given message.
-fn failed(message: &str) -> Error {
+pub(super) fn failed(message: &str) -> Error {
     Error::Failed(message.into())
 }
 
 /// The flags of a round trip: with user interaction, and root, as the test is, checked too.
-const FLAGS: CheckAuthorizationFlags =
+pub(super) const FLAGS: CheckAuthorizationFlags =
     CheckAuthorizationFlags::ALLOW_USER_INTERACTION.union(CheckAuthorizationFlags::ALWAYS_CHECK);
 
 /// The methods that polkit's helper responds by, oldest first.
@@ -1254,13 +1226,14 @@ const METHODS: [Method; 3] = [
 ];
 
 /// The action that the tests check for: pkexec's.
-const ACTION_ID: &str = "org.freedesktop.policykit.exec";
+pub(super) const ACTION_ID: &str = "org.freedesktop.policykit.exec";
 
 /// Another action, to tell checks apart.
 const OTHER_ACTION_ID: &str = "org.freedesktop.login1.reboot";
 
 /// The path of the agent of a test.
-const AGENT: ObjectPath<'static> = ObjectPath::from_static_str_unchecked("/org/example/Agent");
+pub(super) const AGENT: ObjectPath<'static> =
+    ObjectPath::from_static_str_unchecked("/org/example/Agent");
 
 /// The path of another agent of a test.
 const OTHER: ObjectPath<'static> = ObjectPath::from_static_str_unchecked("/org/example/OtherAgent");
@@ -1270,7 +1243,7 @@ const LOCALE: &str = "en_US.UTF-8";
 
 /// polkitd's error for a response whose cookie isn't that of an authentication in progress, or
 /// whose uid isn't that of its agent's user.
-const NO_SESSION: &str = "No session for cookie";
+pub(super) const NO_SESSION: &str = "No session for cookie";
 
 /// polkitd's error for a response whose identity isn't one of those that the agent offered.
 const WRONG_IDENTITY: &str = "The authenticated identity is wrong";

@@ -2,13 +2,15 @@
 
 mod agents;
 mod authentication;
+mod cancellations;
 
 use crate::{
     logind::Logind,
     rules::Verdict,
     subject::{self, Caller, Resolved},
 };
-use agents::{Agents, Registration, Scope, Unregistered};
+use agents::{Agents, Registration, Scope};
+use cancellations::Cancellations;
 use futures_util::StreamExt;
 use std::{collections::HashMap, path::Path, pin::pin};
 use zbus::{
@@ -45,6 +47,8 @@ pub struct Authority {
     userdb: std::path::PathBuf,
     /// The registered authentication agents, and their authentications in progress.
     agents: Agents,
+    /// The checks in progress that can be cancelled.
+    cancellations: Cancellations,
 }
 
 impl Authority {
@@ -60,6 +64,7 @@ impl Authority {
             #[cfg(test)]
             userdb: crate::userdb::SOCKET.into(),
             agents: Agents::default(),
+            cancellations: Cancellations::default(),
         }
     }
 
@@ -150,6 +155,10 @@ impl Authority {
     /// The rules decide whether the subject is authorized, or has to authenticate. A subject that
     /// has to authenticate does so through the agent of its process or session, if `flags` allow
     /// user interaction and there's such an agent. It's a challenge otherwise.
+    ///
+    /// A check with a `cancellation_id` other than the empty one can be cancelled by it, with
+    /// `CancelCheckAuthorization`, until it ends. Until then, no other check of the caller's can
+    /// have it.
     //
     // In a 1-tuple, for zbus to send the result as one argument, a structure, as polkit declares
     // it, and libpolkit reads it: zbus sends a structure on its own as its fields.
@@ -168,66 +177,82 @@ impl Authority {
         flags: CheckAuthorizationFlags,
         cancellation_id: &str,
     ) -> Result<(AuthorizationResult<'static>,), Error> {
-        // Checks can't be cancelled, so the ID to cancel this one by goes unused.
-        let _ = cancellation_id;
+        // First, so that the check can be cancelled while its caller and subject are looked up
+        // too. An empty ID is none.
+        let tracked = match cancellation_id {
+            "" => None,
+            id => Some(self.cancellations.begin(Caller::name_of(&header)?, id)?),
+        };
+        // The authentication that an agent is asked for, while the agent is at it.
+        let mut asked = None;
+        let check = async {
+            let caller = Caller::of(connection, &header).await?;
+            let subject = Resolved::of(connection, &self.logind(connection), &subject).await?;
+            let has_details = !details.is_empty();
+            if !self.may_check(&caller, &subject, has_details) {
+                return Err(not_authorized(has_details));
+            }
+            // TODO: Fail for any action that the authority doesn't know, as polkitd does here, once
+            // it reads polkit's policy files. Until then, fail for an ID that no policy file could
+            // declare: agents show the ID in their dialogs, so any caller could put text there.
+            if !is_action_id(action_id) {
+                return Err(Error::Failed(
+                    format!("Action {action_id} is not registered").into(),
+                ));
+            }
 
-        let caller = Caller::of(connection, &header).await?;
-        let subject = Resolved::of(connection, &self.logind(connection), &subject).await?;
-        let has_details = !details.is_empty();
-        if !self.may_check(&caller, &subject, has_details) {
-            return Err(not_authorized(has_details));
-        }
-        // TODO: Fail for any action that the authority doesn't know, as polkitd does here, once it
-        // reads polkit's policy files. Until then, fail for an ID that no policy file could
-        // declare: agents show the ID in their dialogs, so any caller could put text there.
-        if !is_action_id(action_id) {
-            return Err(Error::Failed(
-                format!("Action {action_id} is not registered").into(),
-            ));
-        }
+            match Verdict::for_subject(subject.uid(), self.root(), flags) {
+                Verdict::Authorized => Ok(AuthorizationResult {
+                    is_authorized: true,
+                    is_challenge: false,
+                    details: HashMap::new(),
+                }),
+                Verdict::AdministratorAuthentication => {
+                    // Authenticating takes the user's interaction, and an agent to ask the user.
+                    let interaction =
+                        flags.contains(CheckAuthorizationFlags::ALLOW_USER_INTERACTION);
+                    let agent = if interaction {
+                        self.agent_for(connection, &subject).await?
+                    } else {
+                        None
+                    };
+                    let Some(agent) = agent else {
+                        return Ok(challenge(&details));
+                    };
 
-        let result = match Verdict::for_subject(subject.uid(), self.root(), flags) {
-            Verdict::Authorized => AuthorizationResult {
-                is_authorized: true,
-                is_challenge: false,
-                details: HashMap::new(),
-            },
-            Verdict::AdministratorAuthentication => {
-                // Authenticating takes the user's interaction, and an agent to ask the user.
-                let agent = if flags.contains(CheckAuthorizationFlags::ALLOW_USER_INTERACTION) {
-                    self.agent_for(connection, &subject).await?
-                } else {
-                    None
-                };
-                let Some(agent) = agent else {
-                    return Ok((challenge(&details),));
-                };
-
-                self.authenticate(agent, &caller, &subject, action_id, &details)
-                    .await?
+                    self.authenticate(agent, &caller, &subject, action_id, &details, &mut asked)
+                        .await
+                }
             }
         };
+        let Some(tracked) = tracked else {
+            return check.await.map(|result| (result,));
+        };
+        if let Some(result) = tracked.run(check).await {
+            return result.map(|result| (result,));
+        }
+        // Cancelled. An agent that the check was waiting for is told to cancel, whether that
+        // reaches it or not: the authentication ended with the check, so nothing that the agent
+        // does changes what the check comes to.
+        if let Some(asked) = asked {
+            let _ = asked.cancel().await;
+        }
 
-        Ok((result,))
+        Err(Error::Cancelled(
+            "The authorization check was cancelled".into(),
+        ))
     }
 
-    /// Cancels the caller's check with `cancellation_id`.
+    /// Cancels the caller's check with `cancellation_id`, which then fails, whatever it has come
+    /// to, and has its agent, if it asked one, cancel the authentication. Fails if the caller has
+    /// no check under way with that ID.
     async fn cancel_check_authorization(
         &self,
         #[zbus(header)] header: Header<'_>,
         cancellation_id: &str,
     ) -> Result<(), Error> {
-        // TODO: Cancel checks, once they can wait for an authentication. Until then, each ends
-        // before its call returns, and so there's none to cancel.
-        let sender = header.sender().map(|sender| sender.as_str());
-
-        Err(Error::Failed(
-            format!(
-                "No such cancellation_id `{cancellation_id}' for name {}",
-                sender.unwrap_or_default()
-            )
-            .into(),
-        ))
+        self.cancellations
+            .cancel(Caller::name_of(&header)?, cancellation_id)
     }
 
     /// The temporary authorizations of `subject`.
@@ -302,12 +327,10 @@ impl Authority {
         let connection = emitter.connection();
         let caller = Caller::of(connection, &header).await?;
         let (scope, _) = self.agent_scope(connection, &caller, &subject).await?;
-        let Unregistered { proxy, cookies } =
-            self.agents.unregister(&scope, caller.name(), object_path)?;
-        for cookie in &cookies {
+        for asked in self.agents.unregister(&scope, caller.name(), object_path)? {
             // The agent is unregistered whether the cancellation reaches it or not, as in polkitd:
             // its authentications end as it answers them, or leaves the bus.
-            let _ = authentication::cancel(&proxy, cookie).await;
+            let _ = asked.cancel().await;
         }
         // The registry has changed whether the signal goes out or not, so failing the call would
         // tell the caller otherwise.
@@ -730,10 +753,15 @@ mod tests {
     use crate::{
         proc::ProcessEntry,
         subject::Process,
-        tests::{OTHER_UID, Root, Setup, own_uid},
+        tests::{OTHER_UID, Root, Setup, calls, next_now, own_uid, while_checking},
     };
-    use std::process;
-    use zbus::{Message, ObjectPath, Variant, names::UniqueName};
+    use futures_util::FutureExt;
+    use std::{pin::Pin, process, sync::Arc};
+    use tokio::sync::SetOnce;
+    use zbus::{
+        MatchRule, Message, MessageStream, ObjectPath, Variant, message, names::UniqueName,
+    };
+    use zbus_polkit::policykit1::agent;
 
     #[tokio::test]
     async fn a_check_without_a_sender_fails() {
@@ -743,22 +771,199 @@ mod tests {
         let call = Message::method_call(PATH, "CheckAuthorization")
             .build(&())
             .unwrap();
-        // Root's process, which a caller taken for root would be authorized for.
-        let subject = Subject::new_for_pid(process::id(), None, None).unwrap();
+
+        // Whether it could be cancelled or not.
+        for cancellation_id in ["", "cancel-me"] {
+            // Root's process, which a caller taken for root would be authorized for.
+            let subject = Subject::new_for_pid(process::id(), None, None).unwrap();
+
+            let result = authority
+                .check_authorization(
+                    call.header(),
+                    &setup.client,
+                    subject,
+                    "org.freedesktop.policykit.exec",
+                    HashMap::new(),
+                    CheckAuthorizationFlags::empty(),
+                    cancellation_id,
+                )
+                .await;
+
+            assert_eq!(result, Err(no_sender()), "{cancellation_id:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cancellation_without_a_sender_fails() {
+        let setup = Setup::new(Root::Me).await;
+        let authority = Authority::for_tests(own_uid(), setup.logind.clone(), setup.userdb.clone());
+        let call = Message::method_call(PATH, "CancelCheckAuthorization")
+            .build(&())
+            .unwrap();
 
         let result = authority
-            .check_authorization(
+            .cancel_check_authorization(call.header(), "cancel-me")
+            .await;
+
+        assert_eq!(result, Err(no_sender()));
+    }
+
+    #[tokio::test]
+    async fn a_check_is_cancelled_as_its_caller_is_resolved() {
+        let setup = Setup::new(Root::Me).await;
+        let authority = Authority::for_tests(own_uid(), setup.logind.clone(), setup.userdb.clone());
+        let sender = setup.client.unique_name().unwrap();
+        let call = Message::method_call(PATH, "CheckAuthorization")
+            .sender(sender)
+            .build(&())
+            .unwrap();
+        // Root's process, which is authorized, unless the check is cancelled first.
+        let subject = Subject::new_for_pid(process::id(), None, None).unwrap();
+        let mut check = pin!(authority.check_authorization(
+            call.header(),
+            &setup.client,
+            subject,
+            "org.freedesktop.policykit.exec",
+            HashMap::new(),
+            CheckAuthorizationFlags::empty(),
+            "cancel-me",
+        ));
+        // As far as the bus's answer to who the caller is.
+        let polled = check.as_mut().now_or_never();
+        assert!(polled.is_none(), "{polled:?}");
+
+        authority.cancellations.cancel(sender, "cancel-me").unwrap();
+
+        let cancelled = Error::Cancelled("The authorization check was cancelled".into());
+        assert_eq!(check.await, Err(cancelled));
+        assert!(authority.cancellations.begin(sender, "cancel-me").is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_dropped_check_frees_its_cancellation_id() {
+        let setup = Setup::new(Root::Me).await;
+        let authority = Authority::for_tests(own_uid(), setup.logind.clone(), setup.userdb.clone());
+        let sender = setup.client.unique_name().unwrap();
+        let call = Message::method_call(PATH, "CheckAuthorization")
+            .sender(sender)
+            .build(&())
+            .unwrap();
+        {
+            let subject = Subject::new_for_pid(process::id(), None, None).unwrap();
+            let mut check = pin!(authority.check_authorization(
                 call.header(),
                 &setup.client,
                 subject,
                 "org.freedesktop.policykit.exec",
                 HashMap::new(),
                 CheckAuthorizationFlags::empty(),
-                "",
-            )
-            .await;
+                "cancel-me",
+            ));
+            let polled = check.as_mut().now_or_never();
+            assert!(polled.is_none(), "{polled:?}");
+            assert!(authority.cancellations.begin(sender, "cancel-me").is_err());
+        }
 
-        assert_eq!(result, Err(Error::Failed("The call has no sender".into())));
+        assert!(authority.cancellations.begin(sender, "cancel-me").is_ok());
+    }
+
+    #[tokio::test]
+    async fn an_answer_that_waits_with_the_cancellation_does_not_save_the_check() {
+        let setup = Setup::new(Root::Me).await;
+        let authority = Authority::for_tests(own_uid(), setup.logind.clone(), setup.userdb.clone());
+        // The agent's connection, which serves nothing, so that the test answers its calls.
+        let agent = setup.connect().await;
+        let _ = register_for_c1(&authority, &agent).await;
+        let mut begins = pin!(calls(&agent, "BeginAuthentication").await);
+        let agent_name = BusName::from(agent.unique_name().unwrap().as_ref());
+        let mut answers = pin!(returns_from(&agent, &agent_name).await);
+        let sender = setup.client.unique_name().unwrap();
+        let call = Message::method_call(PATH, "CheckAuthorization")
+            .sender(sender)
+            .build(&())
+            .unwrap();
+        let subject = Subject::new_for_pid(process::id(), None, None).unwrap();
+        let mut check = pin!(authority.check_authorization(
+            call.header(),
+            &setup.client,
+            subject,
+            "org.freedesktop.policykit.exec",
+            HashMap::new(),
+            INTERACTIVE,
+            "cancel-me",
+        ));
+        let begin = while_checking(check.as_mut(), next(begins.as_mut())).await;
+        // A response that is accepted, and the agent's answer that it succeeded, which reaches the
+        // check's connection while the check isn't polled.
+        let body = begin.body();
+        let request: agent::Request<'_> = body.deserialize().unwrap();
+        let root = Identity::new_for_unix_user(0);
+        authority
+            .agents
+            .respond(&request.cookie, Some(own_uid()), &root)
+            .unwrap();
+        agent.reply(&begin.header(), &()).await.unwrap();
+        next(answers.as_mut()).await;
+
+        authority.cancellations.cancel(sender, "cancel-me").unwrap();
+
+        let cancelled = Error::Cancelled("The authorization check was cancelled".into());
+        assert_eq!(check.await, Err(cancelled));
+    }
+
+    #[tokio::test]
+    async fn a_check_cancelled_as_logind_answers_it_asks_no_agent() {
+        let setup = Setup::new(Root::Me).await;
+        let authority = Authority::for_tests(own_uid(), setup.logind.clone(), setup.userdb.clone());
+        // The agent's connection, which serves nothing: the test only looks at what it's asked.
+        let agent = setup.connect().await;
+        let _ = register_for_c1(&authority, &agent).await;
+        let mut begins = pin!(calls(&agent, "BeginAuthentication").await);
+        // logind holds its answer to the check, which asks for the session of the subject's
+        // process, until the test releases it.
+        let (stalled, released) = (Arc::new(SetOnce::new()), Arc::new(SetOnce::new()));
+        setup.logind_stall.arm({
+            let (stalled, released) = (Arc::clone(&stalled), Arc::clone(&released));
+
+            async move {
+                let _ = stalled.set(());
+                released.wait().await;
+            }
+        });
+        let mut answers = pin!(returns_from(&setup.client, &setup.logind).await);
+        let sender = setup.client.unique_name().unwrap();
+        let call = Message::method_call(PATH, "CheckAuthorization")
+            .sender(sender)
+            .build(&())
+            .unwrap();
+        let subject = Subject::new_for_pid(process::id(), None, None).unwrap();
+        let mut check = pin!(authority.check_authorization(
+            call.header(),
+            &setup.client,
+            subject,
+            "org.freedesktop.policykit.exec",
+            HashMap::new(),
+            INTERACTIVE,
+            "cancel-me",
+        ));
+        while_checking(check.as_mut(), stalled.wait()).await;
+        // logind's answer reaches the check's connection while the check isn't polled.
+        let _ = released.set(());
+        next(answers.as_mut()).await;
+
+        authority.cancellations.cancel(sender, "cancel-me").unwrap();
+
+        let cancelled = Error::Cancelled("The authorization check was cancelled".into());
+        assert_eq!(check.await, Err(cancelled));
+        // A round trip to the bus from the connection that the agent would have been asked
+        // through, after which the call that asked it would be there.
+        DBusProxy::new(&agent)
+            .await
+            .unwrap()
+            .get_id()
+            .await
+            .unwrap();
+        assert!(next_now(begins.as_mut()).is_none());
     }
 
     #[tokio::test]
@@ -1081,6 +1286,34 @@ mod tests {
     fn no_session() -> Error {
         Error::Failed("Cannot determine session the caller is in".into())
     }
+
+    /// The error for a call that doesn't come through the bus, which would have set its sender.
+    fn no_sender() -> Error {
+        Error::Failed("The call has no sender".into())
+    }
+
+    /// The method returns that come from `sender`, as they reach `connection`.
+    async fn returns_from(connection: &Connection, sender: &BusName<'_>) -> MessageStream {
+        let rule = MatchRule::builder()
+            .msg_type(message::Type::MethodReturn)
+            .sender(sender.clone())
+            .build()
+            .unwrap();
+
+        MessageStream::for_match_rule(rule, connection, None)
+            .await
+            .unwrap()
+    }
+
+    /// The next message of `stream`, once it's there.
+    async fn next(mut stream: Pin<&mut MessageStream>) -> Message {
+        stream.next().await.unwrap().unwrap()
+    }
+
+    /// The flags of a check that the subject's agent is to be asked for, if it comes to that, and
+    /// that has root checked too.
+    const INTERACTIVE: CheckAuthorizationFlags = CheckAuthorizationFlags::ALLOW_USER_INTERACTION
+        .union(CheckAuthorizationFlags::ALWAYS_CHECK);
 
     /// The path of the agents that the tests register, which nothing serves.
     const AGENT_PATH: ObjectPath<'static> =

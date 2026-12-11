@@ -14,10 +14,7 @@ pub struct Caller {
 impl Caller {
     /// The sender of the call with the given header, resolved as a `system-bus-name` subject is.
     pub async fn of(connection: &Connection, header: &Header<'_>) -> Result<Self, Error> {
-        // The bus sets the sender of every call that it passes on.
-        let Some(name) = header.sender() else {
-            return Err(Error::Failed("The call has no sender".into()));
-        };
+        let name = Self::name_of(header)?;
         let resolved = Resolved::system_bus_name(connection, name).await?;
 
         Ok(Self {
@@ -25,6 +22,14 @@ impl Caller {
             process: resolved.process(),
             name: name.to_owned(),
         })
+    }
+
+    /// The unique name of the sender of the call with the given header, unresolved.
+    pub fn name_of<'h>(header: &'h Header<'_>) -> Result<&'h UniqueName<'h>, Error> {
+        // The bus sets the sender of every call that it passes on.
+        header
+            .sender()
+            .ok_or_else(|| Error::Failed("The call has no sender".into()))
     }
 
     /// The uid of the caller's user.
