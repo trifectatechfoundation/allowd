@@ -10,6 +10,7 @@ dependencies = [
  "libc",
  "serde",
  "tokio",
+ "tokio-util",
  "zbus",
  "zbus_polkit",
  "zlink",

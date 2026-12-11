@@ -3,7 +3,7 @@
 
 use super::{
     Authority,
-    agents::{Agent, NotBegun},
+    agents::{Agent, Asked, NotBegun},
     challenge, result_details,
 };
 use crate::{
@@ -14,7 +14,7 @@ use crate::{
 };
 use std::{collections::HashMap, sync::Once};
 use zbus::{Connection, Str};
-use zbus_polkit::policykit1::{AuthenticationAgentProxy, AuthorizationResult, Error, Identity};
+use zbus_polkit::policykit1::{AuthorizationResult, Error, Identity};
 
 impl Authority {
     /// Picks the agent that `subject` authenticates through, as polkitd does: the agent registered
@@ -71,6 +71,11 @@ impl Authority {
     /// the agent reports that it succeeded. A dismissal by the agent's user is reported in the
     /// result's details. An agent that isn't registered any more, as it unregistered or left the
     /// bus since it was picked, is no agent: the subject is a challenge.
+    ///
+    /// `asked` holds the authentication while the agent is asked for it, so that the agent can be
+    /// asked to cancel it, should the check be cancelled before the agent answers. An agent whose
+    /// answer crosses the cancellation may get that request too, for a cookie that it no longer
+    /// knows.
     pub(super) async fn authenticate(
         &self,
         agent: Agent,
@@ -78,6 +83,7 @@ impl Authority {
         subject: &Resolved,
         action_id: &str,
         details: &HashMap<&str, &str>,
+        asked: &mut Option<Asked>,
     ) -> Result<AuthorizationResult<'static>, Error> {
         let administrators = self.administrators(subject).await?;
         let identities: Vec<_> = administrators
@@ -114,6 +120,7 @@ impl Authority {
                 Err(NotBegun::CookieTaken) => (),
             }
         };
+        *asked = Some(Asked::new(&agent, *authentication.cookie()));
         let answer = agent
             .proxy()
             .begin_authentication(
@@ -125,6 +132,8 @@ impl Authority {
                 &identities,
             )
             .await;
+        // The agent has answered, so it isn't to be asked to cancel from here on.
+        *asked = None;
         // A response either came before the authentication ends here, or is refused.
         let succeeded = authentication.succeeded();
 
@@ -170,21 +179,6 @@ impl Authority {
             )),
         }
     }
-}
-
-/// Has the agent that `proxy` calls cancel the authentication with `cookie`, without waiting for
-/// it to answer.
-///
-/// The agent can be waiting itself for the call that has it cancel, as one that unregisters with
-/// a blocking call is.
-pub(super) async fn cancel(
-    proxy: &AuthenticationAgentProxy<'_>,
-    cookie: &Cookie,
-) -> zbus::Result<()> {
-    proxy
-        .inner()
-        .call_noreply("CancelAuthentication", &(cookie.as_str(),))
-        .await
 }
 
 /// The message for an agent to show for the action with `action_id`: the `polkit.message` of

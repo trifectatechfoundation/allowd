@@ -40,7 +40,8 @@ follow. It runs on [tokio], and talks D-Bus through [zbus], with its tokio backe
 The modules:
 
 - `authority`: the `org.freedesktop.PolicyKit1.Authority` interface, with `agents` (registered
-  authentication agents) and `authentication` (authenticating through them).
+  authentication agents), `authentication` (authenticating through them) and `cancellations`
+  (checks that can be cancelled).
 - `subject`: callers and subjects, resolved to users and processes, with `caller` (the callers of
   the authority), `resolved` (the subjects that they ask about) and `process` (their processes).
 - `proc`: reads processes, through pidfds and `/proc`.
