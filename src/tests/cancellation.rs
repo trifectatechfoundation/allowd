@@ -10,8 +10,9 @@ use super::{
         self, ACTION_ID, AGENT, FLAGS, NO_SESSION, TestAgent, authorized, challenge, failed,
         respond, response, unauthorized,
     },
-    calls, next_now, own_process, own_session, own_uid, while_checking,
+    bus_name_subject, calls, next_now, own_process, own_session, own_uid, while_checking,
 };
+use futures_util::StreamExt;
 use std::{collections::HashMap, pin::pin};
 use zbus::{message, names::UniqueName};
 use zbus_polkit::policykit1::{
@@ -200,6 +201,55 @@ async fn an_empty_cancellation_id_is_no_cancellation_id() {
     // The first check goes on, until the agent answers.
     agent.release();
     assert_eq!(first.await, Ok(unauthorized()));
+}
+
+#[tokio::test]
+async fn a_check_is_cancelled_as_its_caller_leaves() {
+    let setup = Setup::new(Root::Me).await;
+    let caller = setup.connect().await;
+    // On a connection of its own, which stays, as a desktop's agent does.
+    let agent = TestAgent::register(&setup, &setup.client, AGENT, &own_session(), waiting()).await;
+    let mut cancellations = pin!(calls(&setup.client, "CancelAuthentication").await);
+    let proxy = setup.proxy_on(&caller).await;
+    {
+        // Without an ID, as pkexec checks.
+        let mut check = pin!(check(&proxy, ""));
+        while_checking(check.as_mut(), agent.asked(1)).await;
+    }
+
+    caller.close().await.unwrap();
+
+    let cancellation = cancellations.next().await.unwrap().unwrap();
+    assert_eq!(cancellation.header().path(), Some(&AGENT));
+    assert_eq!(
+        agent.requests()[0].cookie,
+        cancellation.body().deserialize::<&str>().unwrap()
+    );
+}
+
+#[tokio::test]
+async fn a_check_is_cancelled_as_its_subject_leaves() {
+    let setup = Setup::new(Root::Me).await;
+    let leaving = setup.connect().await;
+    let subject = bus_name_subject(&leaving);
+    let agent_connection = setup.connect().await;
+    let agent =
+        TestAgent::register(&setup, &agent_connection, AGENT, &own_session(), waiting()).await;
+    let mut cancellations = pin!(calls(&agent_connection, "CancelAuthentication").await);
+    let proxy = setup.proxy().await;
+    let mut check = pin!(check_with(&proxy, &subject, FLAGS, ""));
+    while_checking(check.as_mut(), agent.asked(1)).await;
+
+    leaving.close().await.unwrap();
+
+    // Rather than authorized, should the agent's user authenticate after all.
+    assert_eq!(check.await, Err(cancelled()));
+    // On the agent's connection, which needn't have read it by the time that the reply is in.
+    let cancellation = cancellations.next().await.unwrap().unwrap();
+    assert_eq!(
+        agent.requests()[0].cookie,
+        cancellation.body().deserialize::<&str>().unwrap()
+    );
 }
 
 /// The replies of an agent that keeps its request waiting: until the authority cancels it, or its

@@ -89,7 +89,7 @@ pkexec id
 From a terminal in a desktop session, the desktop's authentication agent asks for the password.
 Over SSH, there's no such agent, so pkexec asks on the terminal itself. Either way, it runs `id` as
 root once you've authenticated. The hard-coded rules apply to pkexec's own action like to any
-other. Interrupting pkexec while a desktop agent's dialog is up leaves the dialog up.
+other.
 
 Stop allowd with Ctrl+C. polkitd stays down until something next asks for
 `org.freedesktop.PolicyKit1`, which D-Bus activation then starts it for. To check, or to bring it
