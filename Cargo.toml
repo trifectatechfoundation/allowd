@@ -22,9 +22,18 @@ exclude = [
 
 [dependencies]
 futures-util = { version = "0.3.34", default-features = false }
+libc = "0.2.191"
+serde = { version = "1.0.229", default-features = false, features = ["derive"] }
 tokio = { version = "1.54.1", features = ["macros", "rt"] }
+tokio-util = "0.7.20"
 zbus = { version = "6.6", default-features = false, features = ["proxy", "service", "tokio"] }
 zbus_polkit = { version = "7.1", default-features = false, features = ["tokio"] }
+zlink = { version = "0.10.0", default-features = false, features = ["proxy", "tokio", "tracing"] }
+
+[dev-dependencies]
+tokio = { version = "1.54.1", features = ["sync"] }
+zbus_polkit = { version = "7.1", default-features = false, features = ["agent"] }
+zlink = { version = "0.10.0", default-features = false, features = ["service"] }
 
 [profile.release]
 lto = "fat"
