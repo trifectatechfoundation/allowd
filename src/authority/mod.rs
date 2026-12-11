@@ -48,7 +48,7 @@ pub struct Authority {
     userdb: std::path::PathBuf,
     /// The registered authentication agents, and their authentications in progress.
     agents: Agents,
-    /// The checks in progress that can be cancelled.
+    /// The checks in progress.
     cancellations: Cancellations,
 }
 
@@ -82,13 +82,17 @@ impl Authority {
     }
 
     /// Forgets the authentication agents of the connection with the unique name `name`, which has
-    /// left the bus, and returns whether it had any.
+    /// left the bus, and cancels the checks that it makes, and those for it. Tells whether it had
+    /// any agents.
     pub fn forget(&self, name: &UniqueName<'_>) -> bool {
+        self.cancellations.departed(name);
+
         self.agents.forget(name)
     }
 
     /// Forgets the authentication agents of the connections that leave the bus, which `departures`
-    /// reports, emitting `Changed` from `authority` for each connection that had any.
+    /// reports, emitting `Changed` from `authority` for each connection that had any, and cancels
+    /// the checks that the connections make, and those for them.
     ///
     /// `departures` is best matched on an empty new owner
     /// (`receive_name_owner_changed_with_args(&[(2, "")])`), so that the bus only sends the names
@@ -159,7 +163,8 @@ impl Authority {
     ///
     /// A check with a `cancellation_id` other than the empty one can be cancelled by it, with
     /// `CancelCheckAuthorization`, until it ends. Until then, no other check of the caller's can
-    /// have it.
+    /// have it. Any check is cancelled as its caller leaves the bus, and as its subject does, if
+    /// it's a bus name.
     //
     // In a 1-tuple, for zbus to send the result as one argument, a structure, as polkit declares
     // it, and libpolkit reads it: zbus sends a structure on its own as its fields.
@@ -179,11 +184,12 @@ impl Authority {
         cancellation_id: &str,
     ) -> Result<(AuthorizationResult<'static>,), Error> {
         // First, so that the check can be cancelled while its caller and subject are looked up
-        // too. An empty ID is none.
-        let tracked = match cancellation_id {
-            "" => None,
-            id => Some(self.cancellations.begin(Caller::name_of(&header)?, id)?),
-        };
+        // too: a caller or subject that leaves before then fails to be looked up.
+        let tracked = self.cancellations.begin(
+            Caller::name_of(&header)?,
+            cancellation_id,
+            subject.bus_name(),
+        )?;
         // The authentication that an agent is asked for, while the agent is at it.
         let mut asked = None;
         let check = async {
@@ -227,9 +233,6 @@ impl Authority {
                         .await
                 }
             }
-        };
-        let Some(tracked) = tracked else {
-            return check.await.map(|result| (result,));
         };
         if let Some(result) = tracked.run(check).await {
             return result.map(|result| (result,));
@@ -870,7 +873,12 @@ mod tests {
 
         let cancelled = Error::Cancelled("The authorization check was cancelled".into());
         assert_eq!(check.await, Err(cancelled));
-        assert!(authority.cancellations.begin(sender, "cancel-me").is_ok());
+        assert!(
+            authority
+                .cancellations
+                .begin(sender, "cancel-me", None)
+                .is_ok()
+        );
     }
 
     #[tokio::test(flavor = "local")]
@@ -899,10 +907,20 @@ mod tests {
             ));
             let polled = check.as_mut().now_or_never();
             assert!(polled.is_none(), "{polled:?}");
-            assert!(authority.cancellations.begin(sender, "cancel-me").is_err());
+            assert!(
+                authority
+                    .cancellations
+                    .begin(sender, "cancel-me", None)
+                    .is_err()
+            );
         }
 
-        assert!(authority.cancellations.begin(sender, "cancel-me").is_ok());
+        assert!(
+            authority
+                .cancellations
+                .begin(sender, "cancel-me", None)
+                .is_ok()
+        );
     }
 
     #[tokio::test(flavor = "local")]
