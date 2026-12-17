@@ -3,7 +3,7 @@
 use super::Setup;
 use zbus_polkit::policykit1::{AuthorityFeatures, ImplicitAuthorization, Subject};
 
-#[tokio::test]
+#[tokio::test(flavor = "local")]
 async fn backend_is_allowd() {
     let setup = Setup::new().await;
     let proxy = setup.proxy().await;
@@ -19,7 +19,7 @@ async fn backend_is_allowd() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "local")]
 async fn polkits_exec_action_alone_is_known() {
     let setup = Setup::new().await;
 
@@ -38,7 +38,7 @@ async fn polkits_exec_action_alone_is_known() {
     assert_eq!(implicit, [auth_admin; 3]);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "local")]
 async fn no_temporary_authorizations_are_kept() {
     let setup = Setup::new().await;
     let proxy = setup.proxy().await;

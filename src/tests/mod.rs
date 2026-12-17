@@ -48,7 +48,7 @@ impl Setup {
     }
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "local")]
 async fn changed_reaches_the_client() {
     let setup = Setup::new().await;
     let proxy = setup.proxy().await;
