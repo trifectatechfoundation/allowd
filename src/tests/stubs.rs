@@ -6,7 +6,7 @@ use std::{collections::HashMap, process};
 use zbus::{ObjectPath, Variant};
 use zbus_polkit::policykit1::{CheckAuthorizationFlags, Error, Identity, Subject};
 
-#[tokio::test]
+#[tokio::test(flavor = "local")]
 async fn no_subject_is_authorized() {
     let setup = Setup::new().await;
     let proxy = setup.proxy().await;
@@ -34,7 +34,7 @@ async fn no_subject_is_authorized() {
     }
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "local")]
 async fn no_check_can_be_cancelled() {
     let setup = Setup::new().await;
 
@@ -50,7 +50,7 @@ async fn no_check_can_be_cancelled() {
     assert_eq!(result, Err(Error::Failed(message.into())));
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "local")]
 async fn agents_register_and_unregister() {
     let setup = Setup::new().await;
     let proxy = setup.proxy().await;
@@ -71,7 +71,7 @@ async fn agents_register_and_unregister() {
         .unwrap();
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "local")]
 async fn no_response_has_a_known_cookie() {
     let setup = Setup::new().await;
     let proxy = setup.proxy().await;
