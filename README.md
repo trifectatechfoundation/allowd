@@ -35,6 +35,12 @@ The system bus has to be dbus-broker 34 or later, or dbus-daemon 1.16 or later, 
 pidfds of their clients' processes (`ProcessFD`). allowd identifies the process that a caller runs
 in by its pidfd alone: by the time a pid is looked up, another process can have it.
 
+systemd has to be 257 or later: allowd looks sessions up in its logind, and users and groups in its
+userdb. Without systemd-userdbd, which serves userdb, root is the only administrator.
+
+Debian 13 has systemd 257 and dbus-daemon 1.16, but Linux 6.12, so allowd needs a kernel from
+trixie-backports there.
+
 ## Building
 
 ```bash
