@@ -40,6 +40,8 @@ its checks and its authentication agents for now.
 
 The tests run on the session bus, share it with each other and own no well-known names: they reach
 the authority at its unique name. `src/tests` holds the end-to-end tests and their shared setup.
+CI runs the tests on the current Linux, systemd and D-Bus, and in a VM on the oldest that allowd
+supports (see the README's requirements).
 
 [polkit]: https://github.com/polkit-org/polkit
 [tokio]: https://tokio.rs

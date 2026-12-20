@@ -36,6 +36,71 @@ jobs:
           ALLOWD_FAKE_USERDB: 1
         run: dbus-run-session --config-file .github/dbus-session.conf -- cargo --locked test
 
+  # The tests on the oldest Linux, systemd and D-Bus that allowd supports (see the README): Debian 13's
+  # systemd 257 and dbus-daemon 1.16, booted in a VM on Linux 6.13. The test job covers current ones.
+  oldest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # On Debian 13, so that the tests link against its glibc.
+      - name: Build the tests on Debian 13
+        run: |
+          docker run --rm --volume "$PWD:/src" --workdir /src docker.io/library/rust:1-trixie \
+            cargo --locked test --no-run --message-format=json > build.json
+      - name: Make Debian 13's root filesystem
+        run: |
+          docker build --tag allowd-oldest - <<'EOF'
+          FROM docker.io/library/debian:13
+          # Besides what the tests need, what virtme-ng's init needs: udev, ip, poweroff and modprobe.
+          RUN apt-get update \
+              && apt-get install --yes --no-install-recommends dbus systemd-userdbd util-linux \
+                  udev iproute2 systemd-sysv kmod \
+              && useradd --create-home tester
+          EOF
+          docker create --name rootfs allowd-oldest
+          sudo mkdir rootfs
+          docker export rootfs | sudo tar --extract --directory rootfs
+          # Built in the container, at `/src`.
+          tests=$(jq --raw-output 'select(.profile.test) | .executable // empty' build.json)
+          tests=${tests#/src/}
+          sudo install -D "$tests" rootfs/usr/local/bin/allowd-tests
+          sudo install -D --mode 644 .github/dbus-session.conf rootfs/etc/allowd-tests/session.conf
+          sudo install -D /dev/stdin rootfs/usr/local/bin/allowd-run-tests <<'EOF'
+          #!/bin/sh
+          set -eu
+          uname -r
+          systemctl --version | head -1
+          dbus-daemon --version | head -1
+          /usr/lib/systemd/systemd-userdbd &
+          while [ ! -S /run/systemd/userdb/io.systemd.Multiplexer ]; do sleep 0.1; done
+          as_tester() {
+              setpriv --reuid=tester --regid=tester --init-groups env HOME=/home/tester "$@" \
+                  dbus-run-session --config-file /etc/allowd-tests/session.conf \
+                  -- /usr/local/bin/allowd-tests
+          }
+          as_tester
+          as_tester ALLOWD_FAKE_USERDB=1
+          EOF
+      # GitHub's runners have KVM, which only its group may use by default.
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Install virtme-ng
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes virtme-ng
+      # virtme-ng boots Ubuntu's mainline build of the kernel.
+      - name: Run the tests on Linux 6.13
+        run: |
+          vng --verbose --run v6.13 --root rootfs --user root --cpus 4 --memory 4G \
+            -- /usr/local/bin/allowd-run-tests
+
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 30
