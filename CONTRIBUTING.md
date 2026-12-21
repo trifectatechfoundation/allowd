@@ -63,6 +63,8 @@ line of `Cargo.toml` or drop a comment that should have been removed, can skip t
   | `chore`    | Anything else, such as releases                  |               |
 
   Dependency updates are `chore(deps): ...`, which the changelog lists under Dependencies.
+  Features that users don't see, such as internal modules, are `feat(internal): ...`, which the
+  changelog leaves out.
 * Otherwise, please try your best to follow
   [these guidelines](https://handbook.gnome.org/development/commit-messages.html) for commit
   messages.
@@ -154,6 +156,14 @@ names. Where your session has none (in a container or over SSH, for instance), h
 
 ```sh
 dbus-run-session -- cargo test
+```
+
+Some of the tests talk to userdb, systemd's user and group database, so they need systemd-userdbd
+to run (on Debian and Ubuntu, install the `systemd-userdbd` package). Where it can't run, have
+those tests use a fake userdb instead:
+
+```sh
+ALLOWD_FAKE_USERDB=1 cargo test
 ```
 
 Also please ensure that code is formatted correctly by running:
