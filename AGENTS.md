@@ -11,19 +11,19 @@ the humans they work for. Above all:
   body on what changed and why. The human author rewords most of them, so leave out long
   explanations, and lists of the files or items that changed.
 - **Commit messages follow the Conventional Commits**, with the description in lowercase, as
-  `CONTRIBUTING.md` describes.
+  `CONTRIBUTING.md` describes. Use `feat(internal)` for features that users don't see, such as a
+  module that other modules build on, which keeps them out of the changelog.
 - **Never add AI-workflow artifacts, such as design docs and implementation plans, to the
-  repository**: the sessions that the commits link to already record them.
-- **Disclose the AI's help in every commit**, with these trailers and no `Co-Authored-By`:
+  repository**: the sessions that the pull requests link to already record them.
+- **Disclose the AI's help in every commit**, with this trailer and no `Co-Authored-By`:
 
   ```
   Assisted-by: <model name> (<model ID>)
-  Claude-Session: <link to the session>
   ```
 
-  For example, `Assisted-by: Claude Opus 5.5 (claude-opus-5-5)`. Use the tool's own trailer for
-  the session link if it isn't Claude Code. Pull request descriptions link to the session as well.
-  The project's funder, NLnet, requires the sessions to be publicly visible.
+  For example, `Assisted-by: Claude Opus 5.5 (claude-opus-5-5)`. Link the sessions from the pull
+  request's description, not from the commits. The project's funder, NLnet, requires the sessions
+  to be publicly visible.
 
 ## Project overview
 
