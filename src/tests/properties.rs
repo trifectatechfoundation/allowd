@@ -1,11 +1,11 @@
 //! Tests of the authority's static parts: its properties, and what it keeps.
 
-use super::Setup;
+use super::{Root, Setup};
 use zbus_polkit::policykit1::{AuthorityFeatures, ImplicitAuthorization, Subject};
 
-#[tokio::test]
+#[tokio::test(flavor = "local")]
 async fn backend_is_allowd() {
-    let setup = Setup::new().await;
+    let setup = Setup::new(Root::Me).await;
     let proxy = setup.proxy().await;
 
     assert_eq!(&*proxy.backend_name().await.unwrap(), "allowd");
@@ -19,9 +19,9 @@ async fn backend_is_allowd() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "local")]
 async fn polkits_exec_action_alone_is_known() {
-    let setup = Setup::new().await;
+    let setup = Setup::new(Root::Me).await;
 
     let actions = setup.proxy().await.enumerate_actions("").await.unwrap();
 
@@ -38,9 +38,9 @@ async fn polkits_exec_action_alone_is_known() {
     assert_eq!(implicit, [auth_admin; 3]);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "local")]
 async fn no_temporary_authorizations_are_kept() {
-    let setup = Setup::new().await;
+    let setup = Setup::new(Root::Me).await;
     let proxy = setup.proxy().await;
     let session = Subject::new_for_unix_session("1");
 
